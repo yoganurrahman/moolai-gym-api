@@ -66,9 +66,9 @@ No	Menu	Fitur
 deploy
 
 ##Clone
-mkdir ~/projects/moolai-gym-api
+mkdir ~/MOOLAI-WEB-ID/projects/moolai-gym-api
 
-cd ~/projects/moolai-gym-api
+cd ~/MOOLAI-WEB-ID/projects/moolai-gym-api
 git clone https://github.com/yoganurrahman/moolai-gym-api.git .
 
 ## port forwarding
@@ -112,7 +112,7 @@ nohup ./venv/bin/python run.py > pos.log 2>&1 &
 ##auto start
 
 # 1. Copy file service ke systemd
-sudo cp ~/projects/moolai-gym-api/moolai-gym-api.service /etc/systemd/system/
+sudo cp ~/MOOLAI-WEB-ID/projects/moolai-gym-api/moolai-gym-api.service /etc/systemd/system/
 
 # 2. Reload systemd
 sudo systemctl daemon-reload

@@ -5,8 +5,8 @@ After=network.target mysql.service mariadb.service
 [Service]
 Type=simple
 User=yogaanurrahman
-WorkingDirectory=/home/yogaanurrahman/projects/moolai-gym-api
-ExecStart=/home/yogaanurrahman/projects/moolai-gym-api/venv/bin/python run.py
+WorkingDirectory=/home/yogaanurrahman/MOOLAI-WEB-ID/projects/moolai-gym-api
+ExecStart=/home/yogaanurrahman/MOOLAI-WEB-ID/projects/moolai-gym-api/venv/bin/python run.py
 Restart=always
 RestartSec=5
 
