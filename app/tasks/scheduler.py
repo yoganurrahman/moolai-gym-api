@@ -1,52 +1,62 @@
 """
-Scheduler module — APScheduler setup for background cron jobs
+Scheduler module — APScheduler setup for background cron jobs.
+
+Timezone: waktu lokal server (sama dengan date.today()/datetime.now() yang dipakai
+seluruh aplikasi; server dijalankan di WIB/Asia/Jakarta). Bisa dioverride via env
+SCHEDULER_TIMEZONE (mis. "Asia/Jakarta") — pastikan sama dengan zona waktu server.
+
+Semua job idempotent, jadi aman bila terpanggil lebih dari sekali (mis. beberapa worker).
+Jalankan manual: ./venv/bin/python -m app.tasks.run <job|all>
 """
 import logging
+import os
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from app.tasks.membership_jobs import (
-    job_send_expiry_reminders,
-    job_expire_memberships,
-    job_auto_renew_memberships,
-)
-
 logger = logging.getLogger(__name__)
 
-scheduler = BackgroundScheduler()
+_tz = os.getenv("SCHEDULER_TIMEZONE")
+scheduler = BackgroundScheduler(timezone=_tz) if _tz else BackgroundScheduler()
+
+# (job key, hour, minute, description)
+SCHEDULE = [
+    ("auto_checkout", 0, 1, "Tutup check-in terbuka hari sebelumnya"),
+    ("auto_no_show", 0, 5, "Tandai booking kelas/PT lampau sebagai no-show"),
+    ("auto_unfreeze", 0, 10, "Auto-unfreeze membership (frozen_until <= hari ini)"),
+    ("expire_memberships", 0, 15, "Expire membership (tanggal lewat / visit habis)"),
+    ("expire_class_passes", 0, 20, "Expire / complete class pass"),
+    ("expire_pt_packages", 0, 25, "Expire / complete paket PT"),
+    ("resume_subscriptions", 0, 30, "Resume subscription yang selesai pause"),
+    ("auto_renew", 0, 40, "Auto-renew membership -> transaksi pending"),
+    ("expiry_reminders", 8, 0, "Reminder membership H-7 / H-3"),
+]
 
 
 def start_scheduler():
     """Register all cron jobs and start the scheduler."""
+    from app.tasks.run import JOBS  # lazy: avoids runpy warning for `python -m app.tasks.run`
 
-    # 1) Kirim reminder email H-7 dan H-3 sebelum membership expired
-    #    Jalan setiap hari jam 08:00
-    scheduler.add_job(
-        job_send_expiry_reminders,
-        trigger=CronTrigger(hour=8, minute=0),
-        id="send_expiry_reminders",
-        name="Send membership expiry reminders",
-        replace_existing=True,
-    )
+    for key, hour, minute, desc in SCHEDULE:
+        scheduler.add_job(
+            JOBS[key],
+            trigger=CronTrigger(hour=hour, minute=minute),
+            id=key,
+            name=desc,
+            replace_existing=True,
+            coalesce=True,
+            misfire_grace_time=3600,
+        )
 
-    # 2) Tandai membership yang sudah lewat end_date sebagai expired
-    #    Jalan setiap hari jam 00:05
+    # Transaksi pending 48 jam: cek tiap jam agar kedaluwarsa tepat waktu
     scheduler.add_job(
-        job_expire_memberships,
-        trigger=CronTrigger(hour=0, minute=5),
-        id="expire_memberships",
-        name="Expire ended memberships",
+        JOBS["expire_pending_transactions"],
+        trigger=CronTrigger(minute=50),
+        id="expire_pending_transactions",
+        name="Expire transaksi member pending > 48 jam",
         replace_existing=True,
-    )
-
-    # 3) Auto-renew membership yang auto_renew=1 dan expired hari ini
-    #    Jalan setiap hari jam 00:30 (setelah expire job)
-    scheduler.add_job(
-        job_auto_renew_memberships,
-        trigger=CronTrigger(hour=0, minute=30),
-        id="auto_renew_memberships",
-        name="Auto-renew memberships",
-        replace_existing=True,
+        coalesce=True,
+        misfire_grace_time=3600,
     )
 
     scheduler.start()

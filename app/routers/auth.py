@@ -6,9 +6,17 @@ from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db import get_db_connection
-from app.middleware import create_access_token, create_pin_token, verify_bearer_token, verify_pin_token
+from app.middleware import (
+    create_access_token,
+    create_pin_token,
+    verify_bearer_token,
+    verify_pin_token,
+    get_user_branch_scope,
+    assert_can_set_own_default_branch,
+)
 from app.utils.helpers import hash_password, verify_password
-from app.utils.otp import create_otp, verify_otp
+from app.utils.otp import create_otp, verify_otp, OTPRateLimitError
+from app.utils.access import is_cms_role
 from app.utils.email import send_registration_otp_email, send_welcome_email, send_otp_email
 
 logger = logging.getLogger(__name__)
@@ -61,6 +69,51 @@ class RequestOTPRequest(BaseModel):
     email: EmailStr
 
 
+class SetMyDefaultBranchRequest(BaseModel):
+    branch_id: Optional[int] = Field(None, description="ID cabang default, null untuk hapus default")
+
+
+def _otp_rate_limited(e: OTPRateLimitError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail={
+            "error_code": "OTP_RATE_LIMITED",
+            "message": e.message,
+            "retry_after": e.retry_after,
+        },
+        headers={"Retry-After": str(e.retry_after)},
+    )
+
+
+def _accessible_branches(cursor, user_id: int):
+    """Branches the user may use (same rules as the X-Branch-Id dependency)."""
+    scope = get_user_branch_scope(user_id, cursor)
+    if not scope["restricted"]:
+        cursor.execute(
+            "SELECT id, code, name, city FROM branches WHERE is_active = 1 ORDER BY sort_order ASC"
+        )
+        return scope, cursor.fetchall()
+    if not scope["allowed"]:
+        return scope, []
+    placeholders = ",".join(["%s"] * len(scope["allowed"]))
+    cursor.execute(
+        f"SELECT id, code, name, city FROM branches WHERE id IN ({placeholders})",
+        scope["allowed"],
+    )
+    rows = {row["id"]: row for row in cursor.fetchall()}
+    return scope, [rows[bid] for bid in scope["allowed"] if bid in rows]
+
+
+def _app_area(role_name: str, permissions) -> str:
+    """Which app area a user lands in: trainer -> trainer, CMS perms -> cms, else member."""
+    name = (role_name or "member").lower()
+    if name == "trainer":
+        return "trainer"
+    if is_cms_role(name, permissions):
+        return "cms"
+    return "member"
+
+
 class VerifyRegisterRequest(BaseModel):
     email: EmailStr
     otp_code: str = Field(..., min_length=6, max_length=6)
@@ -93,12 +146,15 @@ def request_registration_otp(request: RequestOTPRequest):
                 },
             )
 
-        # Create OTP
-        otp_code, success = create_otp(
-            otp_type="registration_verification",
-            contact_type="email",
-            contact_value=request.email,
-        )
+        # Create OTP (rate limited per email)
+        try:
+            otp_code, success = create_otp(
+                otp_type="registration_verification",
+                contact_type="email",
+                contact_value=request.email,
+            )
+        except OTPRateLimitError as e:
+            raise _otp_rate_limited(e)
 
         if not success:
             raise HTTPException(
@@ -163,11 +219,25 @@ def verify_registration(request: VerifyRegisterRequest):
                 },
             )
 
-        # Verify OTP
+        # Validate optional default branch before consuming the OTP
+        if request.default_branch_id is not None:
+            cursor.execute(
+                "SELECT id FROM branches WHERE id = %s AND is_active = 1",
+                (request.default_branch_id,),
+            )
+            if not cursor.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "INVALID_BRANCH", "message": "Cabang tidak ditemukan atau tidak aktif"},
+                )
+
+        # Verify OTP on THIS connection: it is marked used in the same
+        # transaction as the user INSERT (rolled back if the INSERT fails).
         is_valid, otp_data = verify_otp(
             contact_value=request.email,
             otp_code=request.otp_code,
             otp_type="registration_verification",
+            conn=conn,
         )
 
         if not is_valid:
@@ -209,9 +279,8 @@ def verify_registration(request: VerifyRegisterRequest):
                 datetime.now(),
             ),
         )
-        conn.commit()
-
         user_id = cursor.lastrowid
+        conn.commit()
 
         # Send welcome email (non-blocking, don't fail if email fails)
         try:
@@ -231,9 +300,15 @@ def verify_registration(request: VerifyRegisterRequest):
         }
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()
+        if "Duplicate entry" in str(e):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "EMAIL_EXISTS", "message": "Email sudah terdaftar"},
+            )
         logger.error(f"Error during registration verification: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -369,49 +444,30 @@ def login(request: LoginRequest):
         has_pin = bool(user.get("has_pin"))
         requires_pin = not has_pin
 
-        # Get accessible branches based on role
-        role_name = (user["role_name"] or "member").lower()
-        if role_name in ("superadmin", "admin", "member"):
-            # Superadmin/Admin: all active branches; Member: can visit all branches
-            cursor.execute(
-                "SELECT id, code, name, city FROM branches WHERE is_active = 1 ORDER BY sort_order ASC"
-            )
-            accessible_branches = cursor.fetchall()
-        elif role_name == "trainer":
-            # Trainer: only assigned branches
-            cursor.execute(
-                """
-                SELECT b.id, b.code, b.name, b.city
-                FROM trainer_branches tb
-                JOIN branches b ON tb.branch_id = b.id
-                WHERE tb.trainer_id = (SELECT id FROM trainers WHERE user_id = %s LIMIT 1)
-                  AND b.is_active = 1
-                ORDER BY tb.is_primary DESC, b.sort_order ASC
-                """,
-                (user["id"],),
-            )
-            accessible_branches = cursor.fetchall()
-        elif role_name == "staff":
-            # Staff: default branch only
-            if user["default_branch_id"]:
-                cursor.execute(
-                    "SELECT id, code, name, city FROM branches WHERE id = %s AND is_active = 1",
-                    (user["default_branch_id"],),
-                )
-                accessible_branches = cursor.fetchall()
-            else:
-                accessible_branches = []
-        else:
-            accessible_branches = []
+        # Get accessible branches (same rules as the X-Branch-Id dependency):
+        # superadmin/admin/member: all; trainer: assigned; staff & other CMS
+        # roles: their own branch(es) only.
+        branch_scope, accessible_branches = _accessible_branches(cursor, user["id"])
 
-        # Get default branch info
+        # Get default branch info (restricted users: always one they may access)
         default_branch = None
-        if user.get("default_branch_id"):
+        default_branch_id = branch_scope["default"] if branch_scope["restricted"] else user.get("default_branch_id")
+        if default_branch_id:
             cursor.execute(
                 "SELECT id, code, name, city FROM branches WHERE id = %s",
-                (user["default_branch_id"],),
+                (default_branch_id,),
             )
             default_branch = cursor.fetchone()
+
+        cursor.execute(
+            """
+            SELECT p.name FROM role_permissions rp
+            JOIN permissions p ON rp.permission_id = p.id
+            WHERE rp.role_id = %s
+            """,
+            (user["role_id"],),
+        )
+        permission_names = [row["name"] for row in cursor.fetchall()]
 
         response = {
             "success": True,
@@ -427,8 +483,11 @@ def login(request: LoginRequest):
                 "role": user["role_name"] or "member",
                 "has_pin": has_pin,
                 "default_branch": default_branch,
+                "app_area": _app_area(user["role_name"], permission_names),
+                "branch_restricted": branch_scope["restricted"],
             },
             "branches": accessible_branches,
+            "permissions": permission_names,
         }
 
         return response
@@ -626,13 +685,16 @@ def request_forgot_password_otp(request: ForgotPasswordRequest):
                 },
             )
 
-        # Create OTP
-        otp_code, success = create_otp(
-            otp_type="password_reset",
-            contact_type="email",
-            contact_value=request.email,
-            user_id=user["id"],
-        )
+        # Create OTP (rate limited per email)
+        try:
+            otp_code, success = create_otp(
+                otp_type="password_reset",
+                contact_type="email",
+                contact_value=request.email,
+                user_id=user["id"],
+            )
+        except OTPRateLimitError as e:
+            raise _otp_rate_limited(e)
 
         if not success:
             raise HTTPException(
@@ -693,28 +755,21 @@ def verify_forgot_password(request: ResetPasswordRequest):
         user = cursor.fetchone()
 
         if not user:
+            # Same response as a wrong OTP: don't reveal whether the email exists
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
-                    "error_code": "USER_NOT_FOUND",
-                    "message": "Email tidak ditemukan",
+                    "error_code": "INVALID_OTP",
+                    "message": "Kode OTP tidak valid atau sudah kedaluwarsa",
                 },
             )
 
-        if not user["is_active"]:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "ACCOUNT_INACTIVE",
-                    "message": "Akun tidak aktif. Hubungi administrator.",
-                },
-            )
-
-        # Verify OTP
+        # Verify OTP on this connection (marked used together with the update)
         is_valid, otp_data = verify_otp(
             contact_value=request.email,
             otp_code=request.otp_code,
             otp_type="password_reset",
+            conn=conn,
         )
 
         if not is_valid:
@@ -730,12 +785,23 @@ def verify_forgot_password(request: ResetPasswordRequest):
                 },
             )
 
-        # Hash new password and update
+        if not user["is_active"]:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error_code": "ACCOUNT_INACTIVE",
+                    "message": "Akun tidak aktif. Hubungi administrator.",
+                },
+            )
+
+        # Hash new password and update (also clear login lockout)
         hashed_password = hash_password(request.new_password)
         cursor.execute(
             """
             UPDATE users
-            SET password = %s, token_version = token_version + 1, updated_at = %s
+            SET password = %s, token_version = token_version + 1,
+                failed_login_attempts = 0, locked_until = NULL, updated_at = %s
             WHERE id = %s
             """,
             (hashed_password, datetime.now(), user["id"]),
@@ -773,7 +839,7 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
         cursor.execute(
             """
             SELECT u.id, u.name, u.email, u.phone, u.is_active, u.default_branch_id,
-                   u.created_at,
+                   u.created_at, u.has_pin,
                    r.id as role_id, r.name as role_name,
                    b.code as default_branch_code, b.name as default_branch_name
             FROM users u
@@ -816,6 +882,16 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
                 "name": user["default_branch_name"],
             }
 
+        # Accessible branches (lets the app refresh branch access on start)
+        branch_scope, accessible_branches = _accessible_branches(cursor, user["id"])
+        if branch_scope["restricted"] and (
+            not default_branch or default_branch["id"] not in branch_scope["allowed"]
+        ):
+            default_branch = next(
+                (b for b in accessible_branches if b["id"] == branch_scope["default"]),
+                None,
+            )
+
         return {
             "success": True,
             "data": {
@@ -830,6 +906,10 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
                 },
                 "permissions": permissions,
                 "default_branch": default_branch,
+                "has_pin": bool(user.get("has_pin")),
+                "branches": accessible_branches,
+                "branch_restricted": branch_scope["restricted"],
+                "app_area": _app_area(user["role_name"], [p["name"] for p in permissions]),
                 "created_at": user["created_at"],
             },
         }
@@ -841,6 +921,61 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error_code": "GET_PROFILE_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.put("/me/default-branch")
+def set_my_default_branch(
+    request: SetMyDefaultBranchRequest, auth: dict = Depends(verify_bearer_token)
+):
+    """
+    Persist the user's chosen branch (default_branch_id).
+    Members/admins: any active branch. Trainers: only an assigned branch.
+    Staff & other restricted CMS roles cannot move themselves to another branch
+    (their default branch is their access scope, managed by an administrator).
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        branch = None
+        if request.branch_id is not None:
+            cursor.execute(
+                "SELECT id, code, name, city FROM branches WHERE id = %s AND is_active = 1",
+                (request.branch_id,),
+            )
+            branch = cursor.fetchone()
+            if not branch:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"error_code": "BRANCH_NOT_FOUND", "message": "Cabang tidak ditemukan atau tidak aktif"},
+                )
+
+        assert_can_set_own_default_branch(cursor, auth["user_id"], request.branch_id)
+
+        cursor.execute(
+            "UPDATE users SET default_branch_id = %s, updated_at = %s WHERE id = %s",
+            (request.branch_id, datetime.now(), auth["user_id"]),
+        )
+        conn.commit()
+
+        return {
+            "success": True,
+            "message": "Cabang default berhasil disimpan" if branch else "Default cabang berhasil dihapus",
+            "data": {"default_branch": branch},
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error setting default branch: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "SET_DEFAULT_BRANCH_FAILED", "message": str(e)},
         )
     finally:
         cursor.close()
@@ -886,7 +1021,8 @@ def set_pin(request: SetPinRequest, auth: dict = Depends(verify_bearer_token)):
         cursor.execute(
             """
             UPDATE users
-            SET pin = %s, has_pin = 1, pin_version = 1, updated_at = %s
+            SET pin = %s, has_pin = 1, pin_version = COALESCE(pin_version, 0) + 1,
+                failed_pin_attempts = 0, pin_locked_until = NULL, updated_at = %s
             WHERE id = %s
             """,
             (hashed_pin, datetime.now(), auth["user_id"]),
@@ -993,8 +1129,9 @@ def verify_pin(request: VerifyPinRequest, auth: dict = Depends(verify_bearer_tok
                 conn.commit()
 
                 remaining_attempts = MAX_PIN_ATTEMPTS - failed_attempts
+                # 400 (not 401): a wrong PIN must not look like an expired session
                 raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
                         "error_code": "INVALID_PIN",
                         "message": f"PIN salah. Sisa percobaan: {remaining_attempts}",
@@ -1048,7 +1185,10 @@ def change_pin(request: ChangePinRequest, auth: dict = Depends(verify_bearer_tok
     try:
         # Get user PIN data
         cursor.execute(
-            "SELECT pin, has_pin, pin_version FROM users WHERE id = %s",
+            """
+            SELECT pin, has_pin, pin_version, failed_pin_attempts, pin_locked_until
+            FROM users WHERE id = %s
+            """,
             (auth["user_id"],),
         )
         user = cursor.fetchone()
@@ -1068,13 +1208,49 @@ def change_pin(request: ChangePinRequest, auth: dict = Depends(verify_bearer_tok
                 },
             )
 
+        # Same lockout as verify-pin (change-pin must not bypass it)
+        if user["pin_locked_until"] and datetime.now() < user["pin_locked_until"]:
+            remaining_minutes = max(int(
+                (user["pin_locked_until"] - datetime.now()).total_seconds() / 60
+            ), 1)
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail={
+                    "error_code": "PIN_LOCKED",
+                    "message": f"PIN terkunci. Coba lagi dalam {remaining_minutes} menit.",
+                },
+            )
+
         # Verify old PIN
         if not verify_password(request.old_pin, user["pin"]):
+            failed_attempts = (user["failed_pin_attempts"] or 0) + 1
+            if failed_attempts >= MAX_PIN_ATTEMPTS:
+                cursor.execute(
+                    "UPDATE users SET failed_pin_attempts = %s, pin_locked_until = %s WHERE id = %s",
+                    (
+                        failed_attempts,
+                        datetime.now() + timedelta(minutes=PIN_LOCKOUT_DURATION_MINUTES),
+                        auth["user_id"],
+                    ),
+                )
+                conn.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_423_LOCKED,
+                    detail={
+                        "error_code": "PIN_LOCKED",
+                        "message": f"Terlalu banyak percobaan PIN salah. PIN terkunci selama {PIN_LOCKOUT_DURATION_MINUTES} menit.",
+                    },
+                )
+            cursor.execute(
+                "UPDATE users SET failed_pin_attempts = %s WHERE id = %s",
+                (failed_attempts, auth["user_id"]),
+            )
+            conn.commit()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "error_code": "INVALID_OLD_PIN",
-                    "message": "PIN lama salah",
+                    "message": f"PIN lama salah. Sisa percobaan: {MAX_PIN_ATTEMPTS - failed_attempts}",
                 },
             )
 
@@ -1094,7 +1270,8 @@ def change_pin(request: ChangePinRequest, auth: dict = Depends(verify_bearer_tok
         cursor.execute(
             """
             UPDATE users
-            SET pin = %s, pin_version = %s, updated_at = %s
+            SET pin = %s, pin_version = %s, failed_pin_attempts = 0,
+                pin_locked_until = NULL, updated_at = %s
             WHERE id = %s
             """,
             (hashed_pin, new_pin_version, datetime.now(), auth["user_id"]),

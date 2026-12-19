@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 
 import jwt
-from fastapi import Depends, HTTPException, status, Header, Query
+from fastapi import Depends, HTTPException, status, Header, Query, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 
@@ -481,56 +481,171 @@ def check_permission(auth: dict, permission_name: str) -> None:
 
 
 # ============== Branch Context Dependencies ==============
+#
+# Branch access rules (enforced for every endpoint using get_branch_id /
+# require_branch_id):
+# - superadmin / admin: all active branches; no header = "all branches" (None).
+# - member (and custom roles without CMS permissions): may use any branch.
+# - trainer: only branches in trainer_branches (fallback: default_branch_id).
+# - staff and any other CMS role: only their default_branch_id (plus
+#   trainer_branches if the user is also a trainer).
+# Restricted users sending a foreign X-Branch-Id get 403; restricted users
+# without a header are scoped to their default (primary) branch, never "all".
+
+optional_bearer = HTTPBearer(auto_error=False)
+
+UNRESTRICTED_BRANCH_ROLES = ("superadmin", "admin", "member")
+_MEMBER_BASIC_PERMISSIONS = {"package.view", "class.view", "branch.view"}
 
 
-def get_branch_id(
-    x_branch_id: Optional[int] = Header(None, alias="X-Branch-Id"),
-    branch_id: Optional[int] = Query(None, alias="branch_id"),
-) -> Optional[int]:
+def get_user_branch_scope(user_id: int, cursor=None) -> dict:
     """
-    Extract optional branch_id from X-Branch-Id header or ?branch_id= query param.
-    Header takes priority. Returns None if not provided.
-    Used for optional filtering (e.g. list endpoints).
+    Compute branch access for a user.
+
+    Returns: {"restricted": bool, "allowed": [branch ids], "default": id|None,
+              "role_name": str}
+    For unrestricted users `allowed` is empty (meaning: all active branches).
     """
-    bid = x_branch_id or branch_id
-    if bid is not None:
+    own = cursor is None
+    conn = None
+    if own:
         conn = get_db_connection()
         cursor = conn.cursor(dictionary=True)
-        try:
+    try:
+        cursor.execute(
+            """
+            SELECT u.id, u.role_id, u.default_branch_id, r.name AS role_name
+            FROM users u
+            LEFT JOIN roles r ON u.role_id = r.id
+            WHERE u.id = %s
+            """,
+            (user_id,),
+        )
+        user = cursor.fetchone()
+        if not user:
+            return {"restricted": True, "allowed": [], "default": None, "role_name": ""}
+
+        role_name = (user["role_name"] or "member").lower()
+        if role_name in UNRESTRICTED_BRANCH_ROLES:
+            return {
+                "restricted": False,
+                "allowed": [],
+                "default": user["default_branch_id"],
+                "role_name": role_name,
+            }
+
+        if role_name != "trainer":
+            # Custom role without any CMS permission behaves like a member
             cursor.execute(
-                "SELECT id FROM branches WHERE id = %s AND is_active = 1", (bid,)
+                """
+                SELECT p.name FROM role_permissions rp
+                JOIN permissions p ON rp.permission_id = p.id
+                WHERE rp.role_id = %s
+                """,
+                (user["role_id"],),
             )
-            if not cursor.fetchone():
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "INVALID_BRANCH",
-                        "message": "Cabang tidak ditemukan atau tidak aktif",
-                    },
-                )
-        finally:
+            perms = {row["name"] for row in cursor.fetchall()}
+            if role_name != "staff" and not (perms - _MEMBER_BASIC_PERMISSIONS):
+                return {
+                    "restricted": False,
+                    "allowed": [],
+                    "default": user["default_branch_id"],
+                    "role_name": role_name,
+                }
+
+        # Trainer assignments (primary first)
+        cursor.execute(
+            """
+            SELECT tb.branch_id
+            FROM trainer_branches tb
+            JOIN trainers t ON tb.trainer_id = t.id
+            JOIN branches b ON tb.branch_id = b.id AND b.is_active = 1
+            WHERE t.user_id = %s
+            ORDER BY tb.is_primary DESC, b.sort_order ASC
+            """,
+            (user_id,),
+        )
+        trainer_branch_ids = [row["branch_id"] for row in cursor.fetchall()]
+
+        allowed: List[int] = []
+        default_id = user["default_branch_id"]
+        if role_name == "trainer":
+            allowed = list(trainer_branch_ids)
+            if not allowed and default_id:
+                allowed = [default_id]
+        else:
+            if default_id:
+                allowed.append(default_id)
+            for bid in trainer_branch_ids:
+                if bid not in allowed:
+                    allowed.append(bid)
+
+        # Drop inactive branches (default_branch_id may point to one)
+        if allowed:
+            placeholders = ",".join(["%s"] * len(allowed))
+            cursor.execute(
+                f"SELECT id FROM branches WHERE is_active = 1 AND id IN ({placeholders})",
+                allowed,
+            )
+            active = {row["id"] for row in cursor.fetchall()}
+            allowed = [bid for bid in allowed if bid in active]
+
+        if default_id not in allowed:
+            default_id = allowed[0] if allowed else None
+
+        return {
+            "restricted": True,
+            "allowed": allowed,
+            "default": default_id,
+            "role_name": role_name,
+        }
+    finally:
+        if own:
             cursor.close()
             conn.close()
-    return bid
 
 
-def require_branch_id(
-    x_branch_id: Optional[int] = Header(None, alias="X-Branch-Id"),
-    branch_id: Optional[int] = Query(None, alias="branch_id"),
-) -> int:
+def get_branch_scope(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_bearer),
+) -> Optional[dict]:
     """
-    Extract required branch_id from X-Branch-Id header or ?branch_id= query param.
-    Raises 400 if not provided. Used for write operations that must specify a branch.
+    Branch scope of the caller, or None when there is no (valid) bearer token.
+    Token validity/revocation itself is enforced by verify_bearer_token on the
+    route; here we only need the user id to know which branches are allowed.
     """
-    bid = x_branch_id or branch_id
-    if bid is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error_code": "BRANCH_REQUIRED",
-                "message": "branch_id diperlukan. Pilih cabang terlebih dahulu.",
-            },
-        )
+    if not credentials:
+        return None
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.InvalidTokenError:
+        return None
+    if payload.get("type") != "access" or not payload.get("user_id"):
+        return None
+    scope = get_user_branch_scope(payload["user_id"])
+    # Trainer app endpoints are already scoped to the trainer's own data, so a
+    # missing header there means "all MY branches" (trainer "Semua Cabang").
+    # A foreign X-Branch-Id is still rejected.
+    if (
+        scope.get("restricted")
+        and scope.get("role_name") == "trainer"
+        and request.url.path.startswith("/api/trainer/")
+    ):
+        scope = dict(scope, allow_unscoped=True)
+    return scope
+
+
+def _branch_forbidden() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error_code": "BRANCH_FORBIDDEN",
+            "message": "Anda tidak memiliki akses ke cabang ini",
+        },
+    )
+
+
+def _validate_branch_exists(bid: int) -> None:
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
@@ -548,4 +663,81 @@ def require_branch_id(
     finally:
         cursor.close()
         conn.close()
+
+
+def _resolve_branch(bid: Optional[int], scope: Optional[dict]) -> Optional[int]:
+    if scope and scope.get("restricted"):
+        if bid is None and scope.get("allow_unscoped"):
+            return None
+        if bid is None:
+            # Restricted users are scoped to their default branch, never "all"
+            if not scope.get("default"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error_code": "NO_BRANCH_ACCESS",
+                        "message": "Akun Anda belum ditempatkan di cabang mana pun. Hubungi administrator.",
+                    },
+                )
+            return scope["default"]
+        if bid not in scope.get("allowed", []):
+            raise _branch_forbidden()
+    if bid is not None:
+        _validate_branch_exists(bid)
     return bid
+
+
+def get_branch_id(
+    x_branch_id: Optional[int] = Header(None, alias="X-Branch-Id"),
+    branch_id: Optional[int] = Query(None, alias="branch_id"),
+    scope: Optional[dict] = Depends(get_branch_scope),
+) -> Optional[int]:
+    """
+    Extract optional branch_id from X-Branch-Id header or ?branch_id= query param.
+    Header takes priority. Returns None ("all branches") only for unrestricted
+    users. Restricted users get their default branch and 403 for foreign ones.
+    """
+    bid = x_branch_id or branch_id
+    return _resolve_branch(bid, scope)
+
+
+def require_branch_id(
+    x_branch_id: Optional[int] = Header(None, alias="X-Branch-Id"),
+    branch_id: Optional[int] = Query(None, alias="branch_id"),
+    scope: Optional[dict] = Depends(get_branch_scope),
+) -> int:
+    """
+    Extract required branch_id from X-Branch-Id header or ?branch_id= query param.
+    Raises 400 if not provided (restricted users fall back to their default
+    branch). Raises 403 for a branch the user may not access.
+    """
+    bid = x_branch_id or branch_id
+    if bid is None and not (
+        scope and scope.get("restricted") and not scope.get("allow_unscoped")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error_code": "BRANCH_REQUIRED",
+                "message": "branch_id diperlukan. Pilih cabang terlebih dahulu.",
+            },
+        )
+    return _resolve_branch(bid, scope)
+
+
+def assert_can_set_own_default_branch(cursor, user_id: int, branch_id: Optional[int]) -> None:
+    """
+    Guard for self-service default-branch changes.
+    - unrestricted users (member/admin/superadmin): any active branch (or None)
+    - trainers: only an assigned branch
+    - staff / other CMS roles: not allowed (their default branch IS their
+      access scope and is managed by an administrator)
+    """
+    scope = get_user_branch_scope(user_id, cursor)
+    if not scope["restricted"]:
+        return
+    if scope["role_name"] == "trainer" and branch_id in scope["allowed"]:
+        return
+    if branch_id is not None and branch_id == scope.get("default"):
+        return
+    raise _branch_forbidden()

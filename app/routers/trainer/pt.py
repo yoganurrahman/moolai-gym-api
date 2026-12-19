@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, get_branch_id
+from app.services.pt_service import resolve_pt_booking
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +45,18 @@ def get_my_pt_bookings(
     date_from: Optional[date] = Query(None),
     date_to: Optional[date] = Query(None),
     page: int = Query(1, ge=1),
-    limit: int = Query(20, ge=1, le=100),
+    limit: Optional[int] = Query(None, ge=1, le=500),
     auth: dict = Depends(verify_bearer_token),
     branch_id: Optional[int] = Depends(get_branch_id),
 ):
-    """Get PT bookings assigned to this trainer"""
+    """Get PT bookings assigned to this trainer.
+
+    Default page size is 20; when a closed date range (date_from + date_to) is
+    requested without an explicit limit, all bookings in the range are returned
+    (max 500) so calendar views never get truncated.
+    """
+    if limit is None:
+        limit = 500 if (date_from and date_to) else 20
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -224,44 +232,14 @@ def complete_pt_session(
                 detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan atau bukan milik Anda"},
             )
 
-        # Validate: can only mark attended after session start time
-        if booking.get("booking_date") and booking.get("start_time"):
-            start_time = booking["start_time"]
-            if isinstance(start_time, timedelta):
-                start_time = (datetime.min + start_time).time()
-            booking_datetime = datetime.combine(booking["booking_date"], start_time)
-            if datetime.now() < booking_datetime:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "SESSION_NOT_STARTED",
-                        "message": "Tidak bisa menandai hadir, sesi PT belum dimulai",
-                    },
-                )
-
-        # Update booking to attended
         notes = request.notes if request else None
-        cursor.execute(
-            """
-            UPDATE pt_bookings
-            SET status = 'attended', attended_at = %s, completed_by = %s,
-                notes = COALESCE(%s, notes), updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), auth["user_id"], notes, datetime.now(), booking_id),
-        )
+        resolve_pt_booking(cursor, booking, "attended", by_user_id=auth["user_id"], notes=notes)
 
-        # Check if all sessions used (quota already deducted at booking time)
         cursor.execute(
             "SELECT remaining_sessions FROM member_pt_sessions WHERE id = %s",
             (booking["member_pt_session_id"],),
         )
         pt_session = cursor.fetchone()
-        if pt_session and pt_session["remaining_sessions"] <= 0:
-            cursor.execute(
-                "UPDATE member_pt_sessions SET status = 'completed' WHERE id = %s",
-                (booking["member_pt_session_id"],),
-            )
 
         conn.commit()
 
@@ -316,42 +294,8 @@ def mark_no_show(booking_id: int, auth: dict = Depends(verify_bearer_token)):
                 detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan atau bukan milik Anda"},
             )
 
-        # Validate: can only mark no-show after session start time
-        if booking.get("booking_date") and booking.get("start_time"):
-            start_time = booking["start_time"]
-            if isinstance(start_time, timedelta):
-                start_time = (datetime.min + start_time).time()
-            booking_datetime = datetime.combine(booking["booking_date"], start_time)
-            if datetime.now() < booking_datetime:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "SESSION_NOT_STARTED",
-                        "message": "Tidak bisa menandai no-show, sesi PT belum dimulai",
-                    },
-                )
-
-        # Mark as no-show (session already consumed at booking time, not refunded)
-        cursor.execute(
-            """
-            UPDATE pt_bookings
-            SET status = 'no_show', updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), booking_id),
-        )
-
-        # Check if all sessions used (quota already deducted at booking time)
-        cursor.execute(
-            "SELECT remaining_sessions FROM member_pt_sessions WHERE id = %s",
-            (booking["member_pt_session_id"],),
-        )
-        pt_session = cursor.fetchone()
-        if pt_session and pt_session["remaining_sessions"] <= 0:
-            cursor.execute(
-                "UPDATE member_pt_sessions SET status = 'completed' WHERE id = %s",
-                (booking["member_pt_session_id"],),
-            )
+        # Session already consumed at booking time - no-show does not refund
+        resolve_pt_booking(cursor, booking, "no_show", by_user_id=auth["user_id"])
 
         conn.commit()
 
@@ -389,7 +333,13 @@ def get_my_clients(
         where_clauses = ["mps.trainer_id = %s"]
         params = [trainer_id]
 
-        if status_filter:
+        # "Effective" status: an `active` package past its expire_date is expired
+        # (the nightly job may not have flipped it yet).
+        if status_filter == "active":
+            where_clauses.append("mps.status = 'active' AND mps.expire_date >= CURDATE()")
+        elif status_filter == "expired":
+            where_clauses.append("(mps.status = 'expired' OR (mps.status = 'active' AND mps.expire_date < CURDATE()))")
+        elif status_filter:
             where_clauses.append("mps.status = %s")
             params.append(status_filter)
 
@@ -402,8 +352,10 @@ def get_my_clients(
                    u.phone as member_phone,
                    SUM(mps.total_sessions) as total_sessions,
                    SUM(mps.used_sessions) as used_sessions,
-                   SUM(mps.remaining_sessions) as remaining_sessions,
-                   SUM(CASE WHEN mps.status = 'active' THEN 1 ELSE 0 END) as active_packages,
+                   SUM(CASE WHEN mps.status = 'active' AND mps.expire_date >= CURDATE()
+                            THEN mps.remaining_sessions ELSE 0 END) as remaining_sessions,
+                   SUM(CASE WHEN mps.status = 'active' AND mps.expire_date >= CURDATE()
+                            THEN 1 ELSE 0 END) as active_packages,
                    COUNT(*) as package_count
             FROM member_pt_sessions mps
             JOIN users u ON mps.user_id = u.id
@@ -429,12 +381,16 @@ def get_my_clients(
             cursor.execute(
                 f"""
                 SELECT mps.id as session_id, mps.user_id, mps.total_sessions, mps.used_sessions,
-                       mps.remaining_sessions, mps.start_date, mps.expire_date, mps.status,
+                       mps.remaining_sessions, mps.start_date, mps.expire_date,
+                       CASE WHEN mps.status = 'active' AND mps.expire_date < CURDATE()
+                            THEN 'expired' ELSE mps.status END as status,
+                       (SELECT COUNT(*) FROM pt_bookings pb
+                        WHERE pb.member_pt_session_id = mps.id AND pb.status = 'booked') as booked_sessions,
                        pp.name as package_name
                 FROM member_pt_sessions mps
                 JOIN pt_packages pp ON mps.pt_package_id = pp.id
                 {sess_where_sql}
-                ORDER BY mps.status ASC, mps.expire_date ASC
+                ORDER BY (mps.status = 'active' AND mps.expire_date >= CURDATE()) DESC, mps.expire_date ASC
                 """,
                 sess_params,
             )

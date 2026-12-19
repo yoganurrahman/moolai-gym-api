@@ -8,6 +8,7 @@ from pydantic import BaseModel, EmailStr, Field
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, require_permission
 from app.utils.helpers import hash_password
+from app.utils.access import ensure_can_assign_role, ensure_can_manage_user
 
 logger = logging.getLogger(__name__)
 
@@ -252,13 +253,8 @@ def create_user(
                 detail={"error_code": "EMAIL_EXISTS", "message": "Email sudah terdaftar"},
             )
 
-        # Check if role exists
-        cursor.execute("SELECT id FROM roles WHERE id = %s", (request.role_id,))
-        if not cursor.fetchone():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "ROLE_NOT_FOUND", "message": "Role tidak ditemukan"},
-            )
+        # Check role exists and caller may assign it (no privilege escalation)
+        ensure_can_assign_role(cursor, auth, request.role_id)
 
         # Validate default_branch_id if provided
         if request.default_branch_id is not None:
@@ -337,15 +333,9 @@ def update_user(
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Check if user exists
-        cursor.execute("SELECT u.id, u.role_id FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = %s", (user_id,))
-        user = cursor.fetchone()
-
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "USER_NOT_FOUND", "message": "User tidak ditemukan"},
-            )
+        # Check if user exists and caller may manage this user
+        user = ensure_can_manage_user(cursor, auth, user_id)
+        is_self = user_id == auth["user_id"]
 
         # Build update query
         update_fields = []
@@ -373,14 +363,15 @@ def update_user(
             update_fields.append("phone = %s")
             params.append(request.phone)
 
-        if request.role_id is not None:
-            # Check if role exists
-            cursor.execute("SELECT id FROM roles WHERE id = %s", (request.role_id,))
-            if not cursor.fetchone():
+        role_changed = request.role_id is not None and request.role_id != user["role_id"]
+        if role_changed:
+            if is_self:
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "ROLE_NOT_FOUND", "message": "Role tidak ditemukan"},
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error_code": "CANNOT_CHANGE_OWN_ROLE", "message": "Tidak dapat mengubah role akun sendiri"},
                 )
+            # Check role exists and caller may assign it (no privilege escalation)
+            ensure_can_assign_role(cursor, auth, request.role_id)
             update_fields.append("role_id = %s")
             params.append(request.role_id)
 
@@ -399,8 +390,17 @@ def update_user(
             params.append(request.default_branch_id)
 
         if request.is_active is not None:
+            if is_self and not request.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "CANNOT_DEACTIVATE_SELF", "message": "Tidak dapat menonaktifkan akun sendiri"},
+                )
             update_fields.append("is_active = %s")
             params.append(1 if request.is_active else 0)
+
+        if role_changed or request.is_active is False:
+            # Force re-login so the new role/status applies to every session
+            update_fields.append("token_version = token_version + 1")
 
         if update_fields:
             update_fields.append("updated_at = %s")
@@ -447,20 +447,16 @@ def reset_user_password(
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Check if user exists
-        cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
-        if not cursor.fetchone():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "USER_NOT_FOUND", "message": "User tidak ditemukan"},
-            )
+        # Check if user exists and caller may manage this user
+        ensure_can_manage_user(cursor, auth, user_id)
 
-        # Hash new password and update
+        # Hash new password and update (also clear login lockout)
         hashed_password = hash_password(request.new_password)
         cursor.execute(
             """
             UPDATE users
-            SET password = %s, token_version = token_version + 1, updated_at = %s
+            SET password = %s, token_version = token_version + 1,
+                failed_login_attempts = 0, locked_until = NULL, updated_at = %s
             WHERE id = %s
             """,
             (hashed_password, datetime.now(), user_id),
@@ -501,18 +497,16 @@ def reset_user_pin(
     cursor = conn.cursor(dictionary=True)
 
     try:
-        cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
-        if not cursor.fetchone():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "USER_NOT_FOUND", "message": "User tidak ditemukan"},
-            )
+        # Check if user exists and caller may manage this user
+        ensure_can_manage_user(cursor, auth, user_id)
 
+        # Bump pin_version so PIN tokens issued with the old PIN are revoked
         hashed_pin = hash_password(request.new_pin)
         cursor.execute(
             """
             UPDATE users
-            SET pin = %s, has_pin = 1, failed_pin_attempts = 0, pin_locked_until = NULL, updated_at = %s
+            SET pin = %s, has_pin = 1, pin_version = COALESCE(pin_version, 0) + 1,
+                failed_pin_attempts = 0, pin_locked_until = NULL, updated_at = %s
             WHERE id = %s
             """,
             (hashed_pin, datetime.now(), user_id),
@@ -583,6 +577,9 @@ def delete_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error_code": "CANNOT_DELETE_SELF", "message": "Tidak dapat menghapus akun sendiri"},
             )
+
+        # Caller may only delete users whose role is not above their own
+        ensure_can_manage_user(cursor, auth, user_id)
 
         # Delete user
         cursor.execute("DELETE FROM users WHERE id = %s", (user_id,))

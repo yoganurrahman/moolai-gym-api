@@ -3,11 +3,12 @@ Member Classes Router - Class schedules and booking for members
 """
 import logging
 import uuid
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, time as dtime
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
+from pymysql.err import IntegrityError, OperationalError
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, get_branch_id, require_branch_id
@@ -33,6 +34,413 @@ class PurchaseClassPassRequest(BaseModel):
 
 def _generate_transaction_code():
     return f"TRX-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
+
+
+# ============== Shared class-booking helpers (also used by CMS router) ==============
+#
+# Seat rule (single source of truth): a booking occupies a seat while its status
+# is booked, attended or no_show. Only cancelled bookings free the seat.
+OCCUPYING_STATUSES_SQL = "('booked', 'attended', 'no_show')"
+
+
+def to_time(value):
+    """Normalise a MySQL TIME (timedelta) / 'HH:MM[:SS]' string into datetime.time."""
+    if isinstance(value, timedelta):
+        return (datetime.min + value).time()
+    if isinstance(value, str):
+        parts = [int(p) for p in value.split(":")]
+        while len(parts) < 3:
+            parts.append(0)
+        return dtime(parts[0], parts[1], parts[2])
+    return value
+
+
+def class_start_datetime(class_date: date, start_time) -> datetime:
+    return datetime.combine(class_date, to_time(start_time))
+
+
+def dow_sunday0(d: date) -> int:
+    """Python weekday (0=Mon) -> schedule convention (0=Sun..6=Sat)."""
+    return (d.weekday() + 1) % 7
+
+
+def get_int_setting(cursor, key: str, default: int) -> int:
+    cursor.execute("SELECT value FROM settings WHERE `key` = %s", (key,))
+    row = cursor.fetchone()
+    try:
+        if row and row.get("value") not in (None, ""):
+            return int(row["value"])
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def lock_schedule(cursor, schedule_id: int):
+    """Lock the schedule row (serialises every seat/credit change for this class)."""
+    cursor.execute(
+        """
+        SELECT cs.*, ct.name AS class_name, ct.is_active AS class_type_active
+        FROM class_schedules cs
+        JOIN class_types ct ON cs.class_type_id = ct.id
+        WHERE cs.id = %s
+        FOR UPDATE OF cs
+        """,
+        (schedule_id,),
+    )
+    return cursor.fetchone()
+
+
+def count_occupied_seats(cursor, schedule_id: int, class_date: date) -> int:
+    cursor.execute(
+        f"""
+        SELECT COUNT(*) AS cnt FROM class_bookings
+        WHERE schedule_id = %s AND class_date = %s AND status IN {OCCUPYING_STATUSES_SQL}
+        """,
+        (schedule_id, class_date),
+    )
+    return int(cursor.fetchone()["cnt"])
+
+
+def _bad_request(code: str, message: str, http_status=status.HTTP_400_BAD_REQUEST):
+    return HTTPException(status_code=http_status, detail={"error_code": code, "message": message})
+
+
+def validate_booking_window(cursor, schedule: dict, class_date: date):
+    """Same rules for member and staff bookings: right weekday, not past, not started,
+    and not beyond `class_booking_advance_days`."""
+    if dow_sunday0(class_date) != schedule["day_of_week"]:
+        raise _bad_request("INVALID_DATE", "Tanggal tidak sesuai dengan jadwal kelas")
+    today = date.today()
+    if class_date < today:
+        raise _bad_request("PAST_DATE", "Tidak bisa booking kelas yang sudah lewat")
+    if datetime.now() >= class_start_datetime(class_date, schedule["start_time"]):
+        raise _bad_request("CLASS_STARTED", "Kelas sudah dimulai, tidak bisa booking")
+    max_advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
+    if class_date > today + timedelta(days=max_advance_days):
+        raise _bad_request("TOO_FAR_ADVANCE", f"Booking maksimal H-{max_advance_days}")
+
+
+def list_class_access_options(cursor, user_id: int, class_type_id: Optional[int],
+                              class_date: date, lock: bool = False):
+    """Valid class-access sources for `user_id` on `class_date`, in consumption order.
+
+    Membership: status active, package include_classes=1, the membership period covers
+      the class date (start_date <= class_date <= end_date; a future-start membership
+      created by an extension purchase therefore only covers classes in its own period),
+      not expired today, and class quota left (NULL = unlimited).
+    Class pass: status active, classes left, expire_date >= today and >= class_date,
+      and package class_type_id NULL (all types) or equal to the class type.
+    """
+    options = []
+    lock_mm = " FOR UPDATE OF mm" if lock else ""
+    cursor.execute(
+        f"""
+        SELECT mm.id, mm.class_remaining, mm.start_date, mm.end_date,
+               mp.name AS package_name
+        FROM member_memberships mm
+        JOIN membership_packages mp ON mm.package_id = mp.id
+        WHERE mm.user_id = %s AND mm.status = 'active' AND mp.include_classes = 1
+          AND mm.start_date <= %s
+          AND (mm.end_date IS NULL OR (mm.end_date >= %s AND mm.end_date >= CURDATE()))
+          AND (mm.class_remaining IS NULL OR mm.class_remaining > 0)
+        ORDER BY (mm.class_remaining IS NULL) DESC, mm.end_date ASC, mm.id ASC
+        {lock_mm}
+        """,
+        (user_id, class_date, class_date),
+    )
+    for m in cursor.fetchall():
+        options.append({
+            "access_type": "membership",
+            "id": m["id"],
+            "name": m["package_name"],
+            "unlimited": m["class_remaining"] is None,
+            "remaining": m["class_remaining"],
+            "valid_until": str(m["end_date"]) if m["end_date"] else None,
+            "class_type_id": None,
+        })
+
+    type_clause = ""
+    params = [user_id, class_date]
+    if class_type_id is not None:
+        type_clause = " AND (cp.class_type_id IS NULL OR cp.class_type_id = %s)"
+        params.append(class_type_id)
+    lock_mcp = " FOR UPDATE OF mcp" if lock else ""
+    cursor.execute(
+        f"""
+        SELECT mcp.id, mcp.total_classes, mcp.used_classes, mcp.expire_date,
+               (mcp.total_classes - mcp.used_classes) AS remaining,
+               cp.name AS package_name, cp.class_type_id
+        FROM member_class_passes mcp
+        JOIN class_packages cp ON mcp.class_package_id = cp.id
+        WHERE mcp.user_id = %s AND mcp.status = 'active'
+          AND mcp.used_classes < mcp.total_classes
+          AND mcp.expire_date >= CURDATE() AND mcp.expire_date >= %s
+          {type_clause}
+        ORDER BY (cp.class_type_id IS NULL) ASC, mcp.expire_date ASC, mcp.id ASC
+        {lock_mcp}
+        """,
+        params,
+    )
+    for p in cursor.fetchall():
+        options.append({
+            "access_type": "class_pass",
+            "id": p["id"],
+            "name": p["package_name"],
+            "unlimited": False,
+            "remaining": int(p["remaining"]),
+            "total": p["total_classes"],
+            "valid_until": str(p["expire_date"]) if p["expire_date"] else None,
+            "class_type_id": p["class_type_id"],
+        })
+    return options
+
+
+def consume_access(cursor, option: dict) -> bool:
+    """Deduct one class credit with a guarded UPDATE. Returns False if it lost a race."""
+    if option["access_type"] == "membership":
+        if option["unlimited"]:
+            return True
+        cursor.execute(
+            "UPDATE member_memberships SET class_remaining = class_remaining - 1 "
+            "WHERE id = %s AND status = 'active' AND class_remaining > 0",
+            (option["id"],),
+        )
+        return cursor.rowcount == 1
+    cursor.execute(
+        "UPDATE member_class_passes SET used_classes = used_classes + 1 "
+        "WHERE id = %s AND status = 'active' AND used_classes < total_classes",
+        (option["id"],),
+    )
+    return cursor.rowcount == 1
+
+
+def refund_booking_credit(cursor, booking: dict):
+    """Give back the credit a booking consumed (membership quota or class pass)."""
+    if booking.get("access_type") == "membership" and booking.get("membership_id"):
+        # Unlimited memberships (class_remaining NULL) have nothing to refund.
+        cursor.execute(
+            "UPDATE member_memberships SET class_remaining = class_remaining + 1 "
+            "WHERE id = %s AND class_remaining IS NOT NULL",
+            (booking["membership_id"],),
+        )
+    elif booking.get("access_type") == "class_pass" and booking.get("class_pass_id"):
+        cursor.execute(
+            """
+            UPDATE member_class_passes
+            SET used_classes = used_classes - 1,
+                status = CASE WHEN status = 'completed' AND expire_date >= CURDATE()
+                              THEN 'active' ELSE status END
+            WHERE id = %s AND used_classes > 0
+            """,
+            (booking["class_pass_id"],),
+        )
+
+
+def cancel_and_refund_bookings(cursor, bookings, reason: str) -> int:
+    """Cancel (status booked only, guarded) and refund each booking. Returns count."""
+    cancelled = 0
+    now = datetime.now()
+    for b in bookings:
+        cursor.execute(
+            """
+            UPDATE class_bookings
+            SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
+            WHERE id = %s AND status = 'booked'
+            """,
+            (now, (reason or "")[:255] or None, now, b["id"]),
+        )
+        if cursor.rowcount == 1:
+            refund_booking_credit(cursor, b)
+            cancelled += 1
+    return cancelled
+
+
+def lock_future_booked(cursor, where_sql: str, params) -> list:
+    """Lock `booked` bookings whose class has not started yet, filtered by where_sql."""
+    cursor.execute(
+        f"""
+        SELECT cb.id, cb.user_id, cb.schedule_id, cb.class_date, cb.access_type,
+               cb.membership_id, cb.class_pass_id
+        FROM class_bookings cb
+        JOIN class_schedules cs ON cb.schedule_id = cs.id
+        WHERE cb.status = 'booked'
+          AND TIMESTAMP(cb.class_date, cs.start_time) > NOW()
+          AND {where_sql}
+        FOR UPDATE OF cb
+        """,
+        params,
+    )
+    return cursor.fetchall()
+
+
+def get_cancelled_sessions(cursor, schedule_ids, date_from: date, date_to: date) -> dict:
+    """{(schedule_id, 'YYYY-MM-DD'): reason} for sessions cancelled by staff."""
+    if not schedule_ids:
+        return {}
+    placeholders = ",".join(["%s"] * len(schedule_ids))
+    cursor.execute(
+        f"""
+        SELECT schedule_id, class_date, reason FROM class_session_cancellations
+        WHERE schedule_id IN ({placeholders}) AND class_date BETWEEN %s AND %s
+        """,
+        list(schedule_ids) + [date_from, date_to],
+    )
+    return {(r["schedule_id"], str(r["class_date"])): r["reason"] for r in cursor.fetchall()}
+
+
+def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class_date: date,
+                          branch_id: Optional[int] = None, preferred_access: Optional[dict] = None,
+                          for_staff: bool = False) -> dict:
+    """Book one seat in one transaction (schedule row locked, credit rows locked,
+    guarded updates). Caller must commit. Raises HTTPException on business errors."""
+    subject = "Member" if for_staff else "Kamu"
+
+    schedule = lock_schedule(cursor, schedule_id)
+    if not schedule or not schedule["is_active"] or not schedule["class_type_active"]:
+        raise _bad_request("SCHEDULE_NOT_FOUND", "Jadwal kelas tidak ditemukan", status.HTTP_404_NOT_FOUND)
+
+    if branch_id and schedule["branch_id"] != branch_id:
+        raise _bad_request(
+            "BRANCH_MISMATCH",
+            "Jadwal kelas ini berada di cabang lain. Pilih cabang yang sesuai terlebih dahulu.",
+        )
+
+    validate_booking_window(cursor, schedule, class_date)
+
+    if get_cancelled_sessions(cursor, [schedule_id], class_date, class_date):
+        raise _bad_request("SESSION_CANCELLED", "Sesi kelas ini dibatalkan oleh studio")
+
+    # Plain read: same user/schedule/date is already serialised by the schedule lock and
+    # the unique key catches anything else (a locking read here would take gap locks and
+    # deadlock with the same member booking another schedule concurrently).
+    cursor.execute(
+        """
+        SELECT id, status FROM class_bookings
+        WHERE user_id = %s AND schedule_id = %s AND class_date = %s
+        """,
+        (user_id, schedule_id, class_date),
+    )
+    existing = cursor.fetchone()
+    if existing and existing["status"] != "cancelled":
+        raise _bad_request(
+            "ALREADY_BOOKED",
+            "Member sudah booking kelas ini" if for_staff else "Anda sudah booking kelas ini",
+        )
+    reactivate_id = existing["id"] if existing else None
+
+    new_start, new_end = schedule["start_time"], schedule["end_time"]
+    cursor.execute(
+        """
+        SELECT cb.id, ct.name AS class_name
+        FROM class_bookings cb
+        JOIN class_schedules cs ON cb.schedule_id = cs.id
+        JOIN class_types ct ON cs.class_type_id = ct.id
+        WHERE cb.user_id = %s AND cb.class_date = %s AND cb.status != 'cancelled'
+          AND cb.schedule_id != %s
+          AND cs.start_time < %s AND cs.end_time > %s
+        """,
+        (user_id, class_date, schedule_id, new_end, new_start),
+    )
+    overlap = cursor.fetchone()
+    if overlap:
+        raise _bad_request(
+            "CLASS_TIME_CONFLICT",
+            f"{subject} sudah memiliki kelas '{overlap['class_name']}' pada waktu tersebut",
+        )
+
+    cursor.execute(
+        """
+        SELECT pb.id FROM pt_bookings pb
+        WHERE pb.user_id = %s AND pb.booking_date = %s AND pb.status IN ('booked', 'attended')
+          AND pb.start_time < %s AND pb.end_time > %s
+        """,
+        (user_id, class_date, new_end, new_start),
+    )
+    if cursor.fetchone():
+        raise _bad_request("PT_TIME_CONFLICT", f"{subject} sudah memiliki sesi PT pada waktu tersebut")
+
+    if count_occupied_seats(cursor, schedule_id, class_date) >= schedule["capacity"]:
+        raise _bad_request("CLASS_FULL", "Kelas sudah penuh")
+
+    options = list_class_access_options(cursor, user_id, schedule["class_type_id"], class_date, lock=True)
+    if preferred_access:
+        options = [
+            o for o in options
+            if o["access_type"] == preferred_access.get("access_type")
+            and o["id"] == preferred_access.get("id")
+        ]
+        if not options:
+            raise _bad_request(
+                "INVALID_ACCESS",
+                "Akses yang dipilih tidak berlaku untuk kelas ini (habis, kedaluwarsa, atau beda tipe kelas)",
+            )
+
+    chosen = None
+    for opt in options:
+        if consume_access(cursor, opt):
+            chosen = opt
+            break
+    if not chosen:
+        raise _bad_request(
+            "NO_CLASS_ACCESS",
+            "Member tidak memiliki akses kelas yang berlaku untuk jadwal ini (membership/class pass)"
+            if for_staff else
+            "Anda tidak memiliki akses kelas yang berlaku untuk kelas ini. "
+            "Silakan beli class pass atau upgrade membership.",
+        )
+
+    membership_id = chosen["id"] if chosen["access_type"] == "membership" else None
+    class_pass_id = chosen["id"] if chosen["access_type"] == "class_pass" else None
+    now = datetime.now()
+    if reactivate_id:
+        cursor.execute(
+            """
+            UPDATE class_bookings
+            SET branch_id = %s, access_type = %s, membership_id = %s, class_pass_id = %s,
+                status = 'booked', booked_at = %s, cancelled_at = NULL, cancellation_reason = NULL,
+                attended_at = NULL, completed_by = NULL, updated_at = %s
+            WHERE id = %s AND status = 'cancelled'
+            """,
+            (schedule["branch_id"], chosen["access_type"], membership_id, class_pass_id,
+             now, now, reactivate_id),
+        )
+        if cursor.rowcount != 1:
+            raise _bad_request(
+                "ALREADY_BOOKED",
+                "Member sudah booking kelas ini" if for_staff else "Anda sudah booking kelas ini",
+            )
+        booking_id = reactivate_id
+    else:
+        cursor.execute(
+            """
+            INSERT INTO class_bookings
+            (branch_id, user_id, schedule_id, class_date, access_type, membership_id, class_pass_id,
+             status, booked_at, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'booked', %s, %s)
+            """,
+            (schedule["branch_id"], user_id, schedule_id, class_date, chosen["access_type"],
+             membership_id, class_pass_id, now, now),
+        )
+        booking_id = cursor.lastrowid
+
+    return {
+        "booking_id": booking_id,
+        "class_name": schedule["class_name"],
+        "class_date": str(class_date),
+        "start_time": str(schedule["start_time"]),
+        "room": schedule["room"],
+        "access_type": chosen["access_type"],
+        "access_name": chosen["name"],
+    }
+
+
+def is_duplicate_key_error(e: Exception) -> bool:
+    return isinstance(e, IntegrityError) and bool(e.args) and e.args[0] == 1062
+
+
+def is_retryable_lock_error(e: Exception) -> bool:
+    """InnoDB deadlock (1213) / lock wait timeout (1205): safe to retry the whole transaction."""
+    return isinstance(e, OperationalError) and bool(e.args) and e.args[0] in (1213, 1205)
 
 
 # ============== Endpoints ==============
@@ -146,9 +554,10 @@ def get_class_type_detail(
         )
         images = cursor.fetchall()
 
-        # 3. Get upcoming schedules (next 14 days)
+        # 3. Get upcoming schedules within the booking window (class_booking_advance_days)
+        advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
         date_from = date.today()
-        date_to = date_from + timedelta(days=13)
+        date_to = date_from + timedelta(days=advance_days)
 
         where_clauses = ["cs.is_active = 1", "cs.class_type_id = %s"]
         params = [class_type_id]
@@ -216,6 +625,8 @@ def get_class_type_detail(
                 key = (row["schedule_id"], str(row["class_date"]))
                 user_bookings[key] = row["id"]
 
+        cancelled_sessions = get_cancelled_sessions(cursor, schedule_ids, date_from, date_to)
+
         # Build schedule list with dates
         upcoming = []
         current_date = date_from
@@ -229,16 +640,10 @@ def get_class_type_detail(
                     user_booking_id = user_bookings.get(key)
                     capacity = schedule["capacity"]
 
-                    # Check if class time has already passed
-                    is_past = False
-                    if current_date == date.today():
-                        st = schedule["start_time"]
-                        if isinstance(st, timedelta):
-                            class_start_dt = datetime.combine(date.today(), (datetime.min + st).time())
-                        else:
-                            class_start_dt = datetime.combine(date.today(), st)
-                        if datetime.now() > class_start_dt:
-                            is_past = True
+                    # Class already started (booking closed)
+                    is_past = datetime.now() >= class_start_datetime(current_date, schedule["start_time"])
+                    is_full = booked >= capacity
+                    is_cancelled = key in cancelled_sessions
 
                     upcoming.append({
                         "id": schedule["id"],
@@ -251,45 +656,24 @@ def get_class_type_detail(
                         "room": schedule["room"],
                         "capacity": capacity,
                         "booked_count": booked,
-                        "available_slots": capacity - booked,
-                        "is_full": booked >= capacity,
+                        "available_slots": max(0, capacity - booked),
+                        "is_full": is_full,
                         "is_booked": user_booking_id is not None,
                         "booking_id": user_booking_id,
                         "is_past": is_past,
+                        "is_cancelled": is_cancelled,
+                        "is_bookable": (
+                            not is_past and not is_full and not is_cancelled and user_booking_id is None
+                        ),
                     })
 
             current_date += timedelta(days=1)
 
-        # 4. Check user access
-        # Membership with class access
-        cursor.execute(
-            """
-            SELECT mm.id, mm.class_remaining, mp.include_classes
-            FROM member_memberships mm
-            JOIN membership_packages mp ON mm.package_id = mp.id
-            WHERE mm.user_id = %s AND mm.status = 'active'
-            ORDER BY mm.created_at DESC
-            LIMIT 1
-            """,
-            (auth["user_id"],),
-        )
-        membership = cursor.fetchone()
-        has_membership_access = False
-        if membership and membership["include_classes"]:
-            if membership["class_remaining"] is None or membership["class_remaining"] > 0:
-                has_membership_access = True
-
-        # Class pass remaining
-        cursor.execute(
-            """
-            SELECT COALESCE(SUM(remaining_classes), 0) as total_remaining
-            FROM member_class_passes
-            WHERE user_id = %s AND status = 'active'
-            """,
-            (auth["user_id"],),
-        )
-        class_pass_row = cursor.fetchone()
-        class_pass_remaining = class_pass_row["total_remaining"] if class_pass_row else 0
+        # 4. Check user access (same rules as booking: validity dates, include_classes,
+        #    quota/remaining, class pass type restriction)
+        options = list_class_access_options(cursor, auth["user_id"], class_type_id, date.today())
+        has_membership_access = any(o["access_type"] == "membership" for o in options)
+        class_pass_remaining = sum(o["remaining"] for o in options if o["access_type"] == "class_pass")
 
         access_info = {
             "has_membership_access": has_membership_access,
@@ -305,6 +689,7 @@ def get_class_type_detail(
                 "images": images,
                 "upcoming_schedules": upcoming,
                 "access_info": access_info,
+                "booking_advance_days": advance_days,
             },
         }
 
@@ -338,8 +723,10 @@ def get_class_schedules(
         if not date_to:
             date_to = date_from + timedelta(days=7)
 
-        where_clauses = ["cs.is_active = 1"]
+        where_clauses = ["cs.is_active = 1", "ct.is_active = 1"]
         params = []
+        advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
+        last_bookable_date = date.today() + timedelta(days=advance_days)
 
         if class_type_id:
             where_clauses.append("cs.class_type_id = %s")
@@ -374,6 +761,9 @@ def get_class_schedules(
             params,
         )
         schedules = cursor.fetchall()
+        cancelled_sessions = get_cancelled_sessions(
+            cursor, [s["id"] for s in schedules], date_from, date_to
+        )
 
         # Build schedule list with dates
         result = []
@@ -406,16 +796,10 @@ def get_class_schedules(
                     )
                     user_booking = cursor.fetchone()
 
-                    # Check if class time has already passed
-                    is_past = False
-                    if current_date == date.today():
-                        st = schedule["start_time"]
-                        if isinstance(st, timedelta):
-                            class_start_dt = datetime.combine(date.today(), (datetime.min + st).time())
-                        else:
-                            class_start_dt = datetime.combine(date.today(), st)
-                        if datetime.now() > class_start_dt:
-                            is_past = True
+                    # Class already started (booking closed)
+                    is_past = datetime.now() >= class_start_datetime(current_date, schedule["start_time"])
+                    is_full = booked >= schedule["capacity"]
+                    is_cancelled = (schedule["id"], str(current_date)) in cancelled_sessions
 
                     schedule_copy = {
                         "id": schedule["id"],
@@ -433,11 +817,16 @@ def get_class_schedules(
                         "capacity": schedule["capacity"],
                         "class_date": str(current_date),
                         "booked_count": booked,
-                        "available_slots": schedule["capacity"] - booked,
-                        "is_full": booked >= schedule["capacity"],
+                        "available_slots": max(0, schedule["capacity"] - booked),
+                        "is_full": is_full,
                         "is_booked": user_booking is not None,
                         "booking_id": user_booking["id"] if user_booking else None,
                         "is_past": is_past,
+                        "is_cancelled": is_cancelled,
+                        "is_bookable": (
+                            not is_past and not is_full and not is_cancelled and user_booking is None
+                            and current_date <= last_bookable_date
+                        ),
                     }
                     result.append(schedule_copy)
 
@@ -471,7 +860,7 @@ def get_my_class_passes(auth: dict = Depends(verify_bearer_token)):
             SELECT mcp.*, cp.name as package_name
             FROM member_class_passes mcp
             JOIN class_packages cp ON mcp.class_package_id = cp.id
-            WHERE mcp.user_id = %s AND mcp.status = 'active'
+            WHERE mcp.user_id = %s AND mcp.status = 'active' AND mcp.expire_date >= CURDATE()
             ORDER BY mcp.expire_date ASC
             """,
             (auth["user_id"],),
@@ -500,261 +889,49 @@ def get_my_class_passes(auth: dict = Depends(verify_bearer_token)):
 
 
 @router.post("/book")
-def book_class(request: BookClassRequest, auth: dict = Depends(verify_bearer_token)):
-    """Book a class"""
+def book_class(
+    request: BookClassRequest,
+    auth: dict = Depends(verify_bearer_token),
+    branch_id: Optional[int] = Depends(get_branch_id),
+):
+    """Book a class (seat + credit consumed atomically; must match the selected branch)"""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
-        user_id = auth["user_id"]
-
-        # Get schedule
-        cursor.execute(
-            """
-            SELECT cs.*, ct.name as class_name
-            FROM class_schedules cs
-            JOIN class_types ct ON cs.class_type_id = ct.id
-            WHERE cs.id = %s AND cs.is_active = 1
-            """,
-            (request.schedule_id,),
-        )
-        schedule = cursor.fetchone()
-
-        if not schedule:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Jadwal kelas tidak ditemukan"},
-            )
-
-        # Validate date is correct day of week
-        day_of_week_sunday = (request.class_date.weekday() + 1) % 7
-        if day_of_week_sunday != schedule["day_of_week"]:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "INVALID_DATE", "message": "Tanggal tidak sesuai dengan jadwal kelas"},
-            )
-
-        # Check if date is not in the past
-        if request.class_date < date.today():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "PAST_DATE", "message": "Tidak bisa booking kelas yang sudah lewat"},
-            )
-
-        # Check if class time has already passed today
-        if request.class_date == date.today():
-            start_time = schedule.get("start_time")
-            if start_time is not None:
-                # MySQL TIME comes as timedelta, convert to today's datetime
-                if isinstance(start_time, timedelta):
-                    class_start_dt = datetime.combine(date.today(), (datetime.min + start_time).time())
-                else:
-                    class_start_dt = datetime.combine(date.today(), start_time)
-                if datetime.now() > class_start_dt:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "CLASS_STARTED", "message": "Kelas sudah dimulai, tidak bisa booking"},
-                    )
-
-        # Get booking advance days setting
-        cursor.execute("SELECT value FROM settings WHERE `key` = 'class_booking_advance_days'")
-        setting = cursor.fetchone()
-        max_advance_days = int(setting["value"]) if setting else 7
-
-        if request.class_date > date.today() + timedelta(days=max_advance_days):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "TOO_FAR_ADVANCE",
-                    "message": f"Booking maksimal H-{max_advance_days}",
-                },
-            )
-
-        # Check if already booked (active or cancelled)
-        cursor.execute(
-            """
-            SELECT id, status FROM class_bookings
-            WHERE user_id = %s AND schedule_id = %s AND class_date = %s
-            """,
-            (user_id, request.schedule_id, request.class_date),
-        )
-        existing_booking = cursor.fetchone()
-
-        if existing_booking and existing_booking["status"] != "cancelled":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "ALREADY_BOOKED", "message": "Anda sudah booking kelas ini"},
-            )
-
-        # If there's a cancelled booking, we'll reactivate it instead of creating new
-        reactivate_booking_id = existing_booking["id"] if existing_booking else None
-
-        # Check time overlap with other class bookings on the same date
-        new_start = schedule["start_time"]
-        new_end = schedule["end_time"]
-        cursor.execute(
-            """
-            SELECT cb.id, cs.start_time, cs.end_time, ct.name as class_name
-            FROM class_bookings cb
-            JOIN class_schedules cs ON cb.schedule_id = cs.id
-            JOIN class_types ct ON cs.class_type_id = ct.id
-            WHERE cb.user_id = %s AND cb.class_date = %s AND cb.status != 'cancelled'
-              AND cb.schedule_id != %s
-              AND cs.start_time < %s AND cs.end_time > %s
-            """,
-            (user_id, request.class_date, request.schedule_id, new_end, new_start),
-        )
-        overlap = cursor.fetchone()
-        if overlap:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "CLASS_TIME_CONFLICT",
-                    "message": f"Kamu sudah memiliki kelas '{overlap['class_name']}' pada waktu tersebut",
-                },
-            )
-
-        # Check time overlap with PT bookings on the same date
-        cursor.execute(
-            """
-            SELECT pb.id, pb.start_time, pb.end_time
-            FROM pt_bookings pb
-            WHERE pb.user_id = %s AND pb.booking_date = %s AND pb.status IN ('booked', 'attended')
-              AND pb.start_time < %s AND pb.end_time > %s
-            """,
-            (user_id, request.class_date, new_end, new_start),
-        )
-        pt_overlap = cursor.fetchone()
-        if pt_overlap:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "PT_TIME_CONFLICT",
-                    "message": "Kamu sudah memiliki sesi PT pada waktu tersebut",
-                },
-            )
-
-        # Check capacity
-        cursor.execute(
-            """
-            SELECT COUNT(*) as booked FROM class_bookings
-            WHERE schedule_id = %s AND class_date = %s AND status IN ('booked', 'attended', 'no_show')
-            """,
-            (request.schedule_id, request.class_date),
-        )
-        booked_count = cursor.fetchone()["booked"]
-
-        if booked_count >= schedule["capacity"]:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "CLASS_FULL", "message": "Kelas sudah penuh"},
-            )
-
-        # Check membership/class pass
-        cursor.execute(
-            """
-            SELECT mm.*, mp.include_classes, mp.class_quota
-            FROM member_memberships mm
-            JOIN membership_packages mp ON mm.package_id = mp.id
-            WHERE mm.user_id = %s AND mm.status = 'active'
-            ORDER BY mm.created_at DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
-        membership = cursor.fetchone()
-
-        access_type = None
-        booking_membership_id = None
-        booking_class_pass_id = None
-
-        if membership and membership["include_classes"]:
-            # Check if has quota or unlimited
-            if membership["class_remaining"] is None or membership["class_remaining"] > 0:
-                access_type = "membership"
-                booking_membership_id = membership["id"]
-                # Deduct class quota if not unlimited
-                if membership["class_remaining"] is not None:
-                    cursor.execute(
-                        "UPDATE member_memberships SET class_remaining = class_remaining - 1 WHERE id = %s",
-                        (membership["id"],),
-                    )
-
-        if not access_type:
-            # Check class pass
-            cursor.execute(
-                """
-                SELECT * FROM member_class_passes
-                WHERE user_id = %s AND status = 'active' AND remaining_classes > 0
-                ORDER BY expire_date ASC
-                LIMIT 1
-                """,
-                (user_id,),
-            )
-            class_pass = cursor.fetchone()
-
-            if class_pass:
-                access_type = "class_pass"
-                booking_class_pass_id = class_pass["id"]
-                cursor.execute(
-                    "UPDATE member_class_passes SET used_classes = used_classes + 1 WHERE id = %s",
-                    (class_pass["id"],),
+        for attempt in range(3):
+            try:
+                result = perform_class_booking(
+                    conn, cursor,
+                    user_id=auth["user_id"],
+                    schedule_id=request.schedule_id,
+                    class_date=request.class_date,
+                    branch_id=branch_id,
                 )
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "NO_CLASS_ACCESS",
-                        "message": "Anda tidak memiliki akses kelas. Silakan beli class pass atau upgrade membership.",
-                    },
-                )
-
-        # Create or reactivate booking
-        if reactivate_booking_id:
-            # Reactivate cancelled booking
-            cursor.execute(
-                """
-                UPDATE class_bookings
-                SET access_type = %s, membership_id = %s, class_pass_id = %s,
-                    status = 'booked', booked_at = %s, cancelled_at = NULL, updated_at = %s
-                WHERE id = %s
-                """,
-                (access_type, booking_membership_id, booking_class_pass_id,
-                 datetime.now(), datetime.now(), reactivate_booking_id),
-            )
-            booking_id = reactivate_booking_id
-        else:
-            # Create new booking
-            cursor.execute(
-                """
-                INSERT INTO class_bookings
-                (branch_id, user_id, schedule_id, class_date, access_type, membership_id, class_pass_id,
-                 status, booked_at, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (schedule["branch_id"], user_id, request.schedule_id, request.class_date, access_type,
-                 booking_membership_id, booking_class_pass_id,
-                 "booked", datetime.now(), datetime.now()),
-            )
-            booking_id = cursor.lastrowid
-        conn.commit()
+                conn.commit()
+                break
+            except Exception as e:
+                if attempt < 2 and is_retryable_lock_error(e):
+                    conn.rollback()
+                    continue
+                raise
 
         return {
             "success": True,
             "message": "Booking berhasil",
-            "data": {
-                "booking_id": booking_id,
-                "class_name": schedule["class_name"],
-                "class_date": str(request.class_date),
-                "start_time": str(schedule["start_time"]),
-                "room": schedule["room"],
-            },
+            "data": result,
         }
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()
+        if is_duplicate_key_error(e):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "ALREADY_BOOKED", "message": "Anda sudah booking kelas ini"},
+            )
         logger.error(f"Error booking class: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -767,20 +944,20 @@ def book_class(request: BookClassRequest, auth: dict = Depends(verify_bearer_tok
 
 @router.delete("/book/{booking_id}")
 def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
-    """Cancel a class booking"""
+    """Cancel a class booking (member, respects class_cancel_hours window)"""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
         user_id = auth["user_id"]
 
-        # Get booking (include access_type, membership_id, class_pass_id for refund)
         cursor.execute(
             """
             SELECT cb.*, cs.start_time
             FROM class_bookings cb
             JOIN class_schedules cs ON cb.schedule_id = cs.id
             WHERE cb.id = %s AND cb.user_id = %s AND cb.status = 'booked'
+            FOR UPDATE OF cb
             """,
             (booking_id, user_id),
         )
@@ -792,15 +969,8 @@ def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
                 detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
             )
 
-        # Check cancel window
-        cursor.execute("SELECT value FROM settings WHERE `key` = 'class_cancel_hours'")
-        setting = cursor.fetchone()
-        cancel_hours = int(setting["value"])
-
-        start_time = booking["start_time"]
-        if isinstance(start_time, timedelta):
-            start_time = (datetime.min + start_time).time()
-        class_datetime = datetime.combine(booking["class_date"], start_time)
+        cancel_hours = get_int_setting(cursor, "class_cancel_hours", 1)
+        class_datetime = class_start_datetime(booking["class_date"], booking["start_time"])
         if datetime.now() > class_datetime - timedelta(hours=cancel_hours):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -810,40 +980,10 @@ def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
                 },
             )
 
-        # Cancel booking
-        cursor.execute(
-            """
-            UPDATE class_bookings
-            SET status = 'cancelled', cancelled_at = %s, updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), datetime.now(), booking_id),
-        )
-
-        # Refund class quota based on access_type
-        if booking.get("access_type") == "membership" and booking.get("membership_id"):
-            # Refund membership class quota (only if not unlimited)
-            cursor.execute(
-                """
-                SELECT class_remaining FROM member_memberships WHERE id = %s
-                """,
-                (booking["membership_id"],),
-            )
-            mm = cursor.fetchone()
-            if mm and mm["class_remaining"] is not None:
-                cursor.execute(
-                    "UPDATE member_memberships SET class_remaining = class_remaining + 1 WHERE id = %s",
-                    (booking["membership_id"],),
-                )
-        elif booking.get("access_type") == "class_pass" and booking.get("class_pass_id"):
-            # Refund class pass
-            cursor.execute(
-                """
-                UPDATE member_class_passes
-                SET used_classes = used_classes - 1
-                WHERE id = %s
-                """,
-                (booking["class_pass_id"],),
+        if cancel_and_refund_bookings(cursor, [booking], "Dibatalkan oleh member") != 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "BOOKING_ALREADY_PROCESSED", "message": "Booking sudah diproses"},
             )
 
         conn.commit()
@@ -854,6 +994,7 @@ def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
         }
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()
@@ -871,11 +1012,16 @@ def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
 def get_my_bookings(
     status_filter: Optional[str] = Query(None, alias="status"),
     upcoming_only: bool = Query(True),
+    include_past: bool = Query(False, description="History mode: all dates, all statuses, newest first"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Get my class bookings"""
+    """Get my class bookings.
+
+    Default: upcoming `booked` bookings. `include_past=true`: full history (every status,
+    including past bookings still `booked` that were never marked), newest first.
+    """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -888,12 +1034,17 @@ def get_my_bookings(
         if status_filter and status_filter != "all":
             where_clauses.append("cb.status = %s")
             params.append(status_filter)
-        elif not status_filter:
+        elif not status_filter and not include_past:
             where_clauses.append("cb.status = 'booked'")
 
-        if upcoming_only:
+        if upcoming_only and not include_past:
             where_clauses.append("cb.class_date >= %s")
             params.append(date.today())
+
+        order_sql = (
+            "cb.class_date DESC, cs.start_time DESC" if include_past
+            else "cb.class_date ASC, cs.start_time ASC"
+        )
 
         where_sql = " WHERE " + " AND ".join(where_clauses)
 
@@ -924,15 +1075,20 @@ def get_my_bookings(
             LEFT JOIN users u ON t.user_id = u.id
             LEFT JOIN branches br ON cb.branch_id = br.id
             {where_sql}
-            ORDER BY cb.class_date ASC, cs.start_time ASC
+            ORDER BY {order_sql}
             LIMIT %s OFFSET %s
             """,
             params + [limit, offset],
         )
         bookings = cursor.fetchall()
 
-        # Format times
+        cancel_hours = get_int_setting(cursor, "class_cancel_hours", 1)
+        now = datetime.now()
         for b in bookings:
+            start_dt = class_start_datetime(b["class_date"], b["start_time"])
+            end_dt = class_start_datetime(b["class_date"], b["end_time"])
+            b["is_past"] = now >= end_dt
+            b["can_cancel"] = b["status"] == "booked" and now <= start_dt - timedelta(hours=cancel_hours)
             b["start_time"] = str(b["start_time"])
             b["end_time"] = str(b["end_time"])
 

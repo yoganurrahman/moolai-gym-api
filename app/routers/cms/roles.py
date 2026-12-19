@@ -7,6 +7,13 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, require_permission
+from app.utils.access import (
+    SUPERADMIN_ROLE,
+    ensure_permissions_subset,
+    get_permission_names_by_ids,
+    get_role_permission_names,
+    is_superadmin,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +166,16 @@ def create_role(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        # The "superadmin" name bypasses every permission check
+        if request.name.strip().lower() == SUPERADMIN_ROLE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "RESERVED_ROLE_NAME", "message": "Nama role tidak diperbolehkan"},
+            )
+
+        # Caller may only grant permissions they hold themselves
+        ensure_permissions_subset(auth, get_permission_names_by_ids(cursor, request.permission_ids))
+
         # Check if role name already exists
         cursor.execute("SELECT id FROM roles WHERE name = %s", (request.name,))
         if cursor.fetchone():
@@ -179,7 +196,7 @@ def create_role(
 
         # Insert permissions
         if request.permission_ids:
-            for permission_id in request.permission_ids:
+            for permission_id in set(request.permission_ids):
                 cursor.execute(
                     "INSERT INTO role_permissions (role_id, permission_id) VALUES (%s, %s)",
                     (role_id, permission_id),
@@ -239,11 +256,30 @@ def update_role(
                 detail={"error_code": "CANNOT_UPDATE_SUPERADMIN", "message": "Role superadmin tidak dapat diubah"},
             )
 
+        if not is_superadmin(auth):
+            # Nobody but superadmin may edit their own role
+            if role_id == auth.get("role_id"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error_code": "CANNOT_UPDATE_OWN_ROLE", "message": "Tidak dapat mengubah role Anda sendiri"},
+                )
+            # Cannot edit a role that has more access than the caller
+            ensure_permissions_subset(auth, get_role_permission_names(cursor, role_id))
+            if request.permission_ids is not None:
+                ensure_permissions_subset(auth, get_permission_names_by_ids(cursor, request.permission_ids))
+        elif request.permission_ids is not None:
+            get_permission_names_by_ids(cursor, request.permission_ids)
+
         # Build update query dynamically
         update_fields = []
         params = []
 
         if request.name is not None:
+            if request.name.strip().lower() == SUPERADMIN_ROLE:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "RESERVED_ROLE_NAME", "message": "Nama role tidak diperbolehkan"},
+                )
             # Check if new name conflicts
             cursor.execute(
                 "SELECT id FROM roles WHERE name = %s AND id != %s",
@@ -281,7 +317,7 @@ def update_role(
             cursor.execute("DELETE FROM role_permissions WHERE role_id = %s", (role_id,))
 
             # Insert new permissions
-            for permission_id in request.permission_ids:
+            for permission_id in set(request.permission_ids):
                 cursor.execute(
                     "INSERT INTO role_permissions (role_id, permission_id) VALUES (%s, %s)",
                     (role_id, permission_id),

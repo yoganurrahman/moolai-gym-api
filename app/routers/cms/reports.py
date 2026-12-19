@@ -70,7 +70,8 @@ def get_dashboard(
                 COUNT(*) as total_transactions,
                 COALESCE(AVG(grand_total), 0) as avg_transaction
             FROM transactions
-            WHERE payment_status = 'paid' AND DATE(created_at) BETWEEN %s AND %s
+            WHERE payment_status = 'paid'
+              AND DATE(COALESCE(paid_at, created_at)) BETWEEN %s AND %s
             {branch_filter}
             """,
             revenue_params,
@@ -97,15 +98,16 @@ def get_dashboard(
         )
         checkin_stats = cursor.fetchone()
 
-        # Currently in gym (always today)
-        currently_in_params = [today]
+        # Currently in gym = open GYM check-ins regardless of date
+        # (class_only / pt check-ins excluded; same definition as /cms/checkins)
+        currently_in_params = []
         if branch_id:
             currently_in_params.append(branch_id)
         cursor.execute(
             f"""
             SELECT COUNT(*) as currently_in
             FROM member_checkins
-            WHERE DATE(checkin_time) = %s AND checkout_time IS NULL
+            WHERE checkin_type = 'gym' AND checkout_time IS NULL
             {checkin_branch_filter}
             """,
             currently_in_params,
@@ -205,16 +207,18 @@ def get_revenue_report(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        # Revenue is attributed to the payment date (paid_at), not creation
+        # date; paid_at is set on every paid transaction (approve/cash).
         # Group by format
         if group_by == "day":
             date_format = "%Y-%m-%d"
-            group_sql = "DATE(t.created_at)"
+            group_sql = "DATE(COALESCE(t.paid_at, t.created_at))"
         elif group_by == "week":
             date_format = "%Y-%W"
-            group_sql = "YEARWEEK(t.created_at)"
+            group_sql = "YEARWEEK(COALESCE(t.paid_at, t.created_at))"
         else:  # month
             date_format = "%Y-%m"
-            group_sql = "DATE_FORMAT(t.created_at, '%%Y-%%m')"
+            group_sql = "DATE_FORMAT(COALESCE(t.paid_at, t.created_at), '%%Y-%%m')"
 
         # Branch filter
         branch_filter = "AND t.branch_id = %s" if branch_id else ""
@@ -232,7 +236,7 @@ def get_revenue_report(
                     SUM(t.discount_amount) as discount_given
                 FROM transactions t
                 WHERE t.payment_status = 'paid'
-                AND DATE(t.created_at) BETWEEN %s AND %s
+                AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
                 {branch_filter}
                 GROUP BY {group_sql}
                 ORDER BY period ASC
@@ -253,7 +257,7 @@ def get_revenue_report(
                 FROM transactions t
                 LEFT JOIN branches b ON t.branch_id = b.id
                 WHERE t.payment_status = 'paid'
-                AND DATE(t.created_at) BETWEEN %s AND %s
+                AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
                 GROUP BY {group_sql}, t.branch_id
                 ORDER BY period ASC, branch_name ASC
                 """,
@@ -276,7 +280,7 @@ def get_revenue_report(
             FROM transaction_items ti
             JOIN transactions t ON ti.transaction_id = t.id
             WHERE t.payment_status = 'paid'
-            AND DATE(t.created_at) BETWEEN %s AND %s
+            AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
             {branch_filter}
             GROUP BY ti.item_type
             ORDER BY revenue DESC
@@ -297,7 +301,7 @@ def get_revenue_report(
                 SUM(t.grand_total) as revenue
             FROM transactions t
             WHERE t.payment_status = 'paid'
-            AND DATE(t.created_at) BETWEEN %s AND %s
+            AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
             {branch_filter}
             GROUP BY t.payment_method
             ORDER BY revenue DESC
@@ -320,7 +324,7 @@ def get_revenue_report(
                 COALESCE(AVG(t.grand_total), 0) as avg_transaction
             FROM transactions t
             WHERE t.payment_status = 'paid'
-            AND DATE(t.created_at) BETWEEN %s AND %s
+            AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
             {branch_filter}
             """,
             base_params,
@@ -342,7 +346,7 @@ def get_revenue_report(
                 FROM transactions t
                 LEFT JOIN branches b ON t.branch_id = b.id
                 WHERE t.payment_status = 'paid'
-                AND DATE(t.created_at) BETWEEN %s AND %s
+                AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
                 GROUP BY t.branch_id
                 ORDER BY revenue DESC
                 """,

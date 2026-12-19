@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, get_branch_id
+from app.services import checkin_service
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +188,7 @@ def get_my_class_schedule(
             JOIN class_types ct ON cs.class_type_id = ct.id
             LEFT JOIN branches br ON cs.branch_id = br.id
             WHERE cs.trainer_id = %s AND cs.is_active = 1 AND cs.is_recurring = 1
+              AND ct.is_active = 1
         """
         recurring_params = [trainer_id]
         if branch_id:
@@ -195,6 +197,18 @@ def get_my_class_schedule(
         recurring_sql += " ORDER BY cs.day_of_week ASC, cs.start_time ASC"
         cursor.execute(recurring_sql, recurring_params)
         recurring = cursor.fetchall()
+
+        # Sesi yang dibatalkan staff (cancel-session) di rentang tanggal ini
+        cancelled_sessions = set()
+        if recurring:
+            cursor.execute(
+                "SELECT schedule_id, class_date FROM class_session_cancellations "
+                "WHERE class_date BETWEEN %s AND %s",
+                (date_from, date_to),
+            )
+            cancelled_sessions = {
+                (r["schedule_id"], r["class_date"]) for r in cursor.fetchall()
+            }
 
         # Build schedule per date
         schedule_by_date = []
@@ -210,11 +224,13 @@ def get_my_class_schedule(
             for s in recurring:
                 if s["day_of_week"] == day_of_week:
                     # Count bookings for this schedule on this date
+                    # (booked + attended + no_show menempati kursi, sama seperti di modul kelas)
                     cursor.execute(
                         """
                         SELECT COUNT(*) as booked
                         FROM class_bookings
-                        WHERE schedule_id = %s AND class_date = %s AND status IN ('booked', 'attended')
+                        WHERE schedule_id = %s AND class_date = %s
+                          AND status IN ('booked', 'attended', 'no_show')
                         """,
                         (s["id"], current),
                     )
@@ -230,6 +246,7 @@ def get_my_class_schedule(
                         "room": s["room"],
                         "capacity": s["capacity"],
                         "booked": booked,
+                        "is_cancelled": (s["id"], current) in cancelled_sessions,
                         "branch_name": s["branch_name"],
                         "branch_code": s["branch_code"],
                     })
@@ -394,7 +411,10 @@ def get_trainer_statistics(
         )
         total_class_sessions = cursor.fetchone()["total_class_sessions"]
 
-        # Commission info
+        # Commission (keputusan #4): per sesi 'attended' / 'no_show'
+        #   nilai sesi = harga paket ÷ jumlah sesi paket, × komisi%.
+        #   Fallback bila harga paket tidak diketahui: rate_per_session × komisi%.
+        #   Cancelled & booking lewat yang belum diupdate (masih 'booked') TIDAK dihitung.
         cursor.execute(
             "SELECT rate_per_session, commission_percentage FROM trainers WHERE id = %s",
             (trainer_id,),
@@ -402,10 +422,31 @@ def get_trainer_statistics(
         trainer_info = cursor.fetchone()
         rate = float(trainer_info["rate_per_session"] or 0)
         commission_pct = float(trainer_info["commission_percentage"] or 0)
-        commission_sessions = (
-            pt_summary["attended"] + pt_summary["no_show"] + pt_summary["pt_pending_update"]
+        cursor.execute(
+            """
+            SELECT pp.price, pp.session_count
+            FROM pt_bookings pb
+            LEFT JOIN member_pt_sessions mps ON pb.member_pt_session_id = mps.id
+            LEFT JOIN pt_packages pp ON mps.pt_package_id = pp.id
+            WHERE pb.trainer_id = %s AND pb.booking_date BETWEEN %s AND %s
+              AND pb.status IN ('attended', 'no_show')
+            """,
+            (trainer_id, date_from, date_to),
         )
-        estimated_earnings = round(rate * commission_sessions * commission_pct / 100)
+        commission_rows = cursor.fetchall()
+        commission_sessions = len(commission_rows)
+        gross_value = 0.0
+        fallback_sessions = 0
+        for row in commission_rows:
+            price = float(row["price"] or 0)
+            count = int(row["session_count"] or 0)
+            if price > 0 and count > 0:
+                gross_value += price / count
+            else:
+                gross_value += rate
+                fallback_sessions += 1
+        estimated_earnings = round(gross_value * commission_pct / 100)
+        avg_session_value = round(gross_value / commission_sessions) if commission_sessions else 0
 
         # PT by period (daily breakdown)
         cursor.execute(
@@ -465,6 +506,8 @@ def get_trainer_statistics(
                     "rate_per_session": rate,
                     "commission_percentage": commission_pct,
                     "session_count": commission_sessions,
+                    "avg_session_value": avg_session_value,
+                    "fallback_sessions": fallback_sessions,
                     "estimated_earnings": estimated_earnings,
                 },
                 "pt_by_period": pt_by_period,
@@ -485,72 +528,95 @@ def get_trainer_statistics(
         conn.close()
 
 
-@router.post("/class-bookings/{booking_id}/attend")
-def mark_class_attended(
-    booking_id: int,
-    auth: dict = Depends(verify_bearer_token),
-):
-    """Mark a class booking as attended"""
+def _set_class_booking_status(booking_id: int, new_status: str, auth: dict) -> dict:
+    """
+    Tandai hadir / no-show booking kelas secara manual oleh trainer pemilik kelas.
+    Aturan waktu (server-side):
+      - hadir   : mulai (jam mulai - class_checkin_before_minutes) pada hari kelas
+                  (0 = sepanjang hari kelas); setelahnya selalu boleh.
+      - no-show : hanya setelah kelas dimulai.
+    No-show = kredit tetap terpakai (tidak di-refund).
+    """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
         trainer_id = _get_trainer_id(cursor, auth["user_id"])
 
-        # Get booking and verify it belongs to this trainer's class
-        cursor.execute(
-            """
-            SELECT cb.id, cb.status, u.name as member_name, cs.trainer_id
-            FROM class_bookings cb
-            JOIN class_schedules cs ON cb.schedule_id = cs.id
-            JOIN users u ON cb.user_id = u.id
-            WHERE cb.id = %s AND cb.status = 'booked'
-            """,
-            (booking_id,),
-        )
-        booking = cursor.fetchone()
-
+        booking = checkin_service.get_class_booking(cursor, booking_id, for_update=True)
         if not booking:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
             )
-
         if booking["trainer_id"] != trainer_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error_code": "NOT_YOUR_CLASS", "message": "Kelas ini bukan milik Anda"},
             )
+        if booking["status"] != "booked":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "BOOKING_ALREADY_PROCESSED", "message": "Booking sudah diproses sebelumnya"},
+            )
 
-        # Update to attended
-        cursor.execute(
-            """
-            UPDATE class_bookings
-            SET status = 'attended', attended_at = %s, completed_by = %s, updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), auth["user_id"], datetime.now(), booking_id),
-        )
+        cursor.execute("SELECT name FROM users WHERE id = %s", (booking["user_id"],))
+        member = cursor.fetchone()
+        member_name = member["name"] if member else "Member"
+
+        if new_status == "attended":
+            checkin_service.check_attendance_window(
+                booking["class_date"], booking["start_time"],
+                checkin_service.get_setting_int(cursor, "class_checkin_before_minutes", 0), "kelas",
+            )
+            checkin_service.mark_class_booking_attended(cursor, booking_id, auth["user_id"])
+            message = f"{member_name} berhasil ditandai hadir"
+        else:
+            if datetime.now() < checkin_service.session_start(booking["class_date"], booking["start_time"]):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "SESSION_NOT_STARTED", "message": "Tidak bisa menandai no-show, kelas belum dimulai"},
+                )
+            cursor.execute(
+                "UPDATE class_bookings SET status = 'no_show', completed_by = %s, updated_at = %s "
+                "WHERE id = %s AND status = 'booked'",
+                (auth["user_id"], datetime.now(), booking_id),
+            )
+            if cursor.rowcount != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"error_code": "BOOKING_ALREADY_PROCESSED", "message": "Booking sudah diproses sebelumnya"},
+                )
+            message = f"{member_name} ditandai tidak hadir"
 
         conn.commit()
-
-        return {
-            "success": True,
-            "message": f"{booking['member_name']} berhasil ditandai hadir",
-        }
+        return {"success": True, "message": message}
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()
-        logger.error(f"Error marking class attended: {e}", exc_info=True)
+        logger.error(f"Error updating class booking {booking_id} -> {new_status}: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "MARK_ATTENDED_FAILED", "message": str(e)},
+            detail={
+                "error_code": "MARK_ATTENDED_FAILED" if new_status == "attended" else "MARK_NO_SHOW_FAILED",
+                "message": str(e),
+            },
         )
     finally:
         cursor.close()
         conn.close()
+
+
+@router.post("/class-bookings/{booking_id}/attend")
+def mark_class_attended(
+    booking_id: int,
+    auth: dict = Depends(verify_bearer_token),
+):
+    """Mark a class booking as attended"""
+    return _set_class_booking_status(booking_id, "attended", auth)
 
 
 @router.post("/class-bookings/{booking_id}/no-show")
@@ -559,200 +625,11 @@ def mark_class_no_show(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Mark a class booking as no-show"""
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
-    try:
-        trainer_id = _get_trainer_id(cursor, auth["user_id"])
-
-        # Get booking and verify it belongs to this trainer's class
-        cursor.execute(
-            """
-            SELECT cb.id, cb.status, u.name as member_name, cs.trainer_id
-            FROM class_bookings cb
-            JOIN class_schedules cs ON cb.schedule_id = cs.id
-            JOIN users u ON cb.user_id = u.id
-            WHERE cb.id = %s AND cb.status = 'booked'
-            """,
-            (booking_id,),
-        )
-        booking = cursor.fetchone()
-
-        if not booking:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
-            )
-
-        if booking["trainer_id"] != trainer_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error_code": "NOT_YOUR_CLASS", "message": "Kelas ini bukan milik Anda"},
-            )
-
-        # Update to no_show
-        cursor.execute(
-            """
-            UPDATE class_bookings
-            SET status = 'no_show', updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), booking_id),
-        )
-
-        conn.commit()
-
-        return {
-            "success": True,
-            "message": f"{booking['member_name']} ditandai tidak hadir",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"Error marking class no-show: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "MARK_NO_SHOW_FAILED", "message": str(e)},
-        )
-    finally:
-        cursor.close()
-        conn.close()
+    return _set_class_booking_status(booking_id, "no_show", auth)
 
 
-@router.post("/pt-bookings/{booking_id}/attend")
-def mark_pt_attended(
-    booking_id: int,
-    auth: dict = Depends(verify_bearer_token),
-):
-    """Mark a PT booking as attended"""
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
-    try:
-        trainer_id = _get_trainer_id(cursor, auth["user_id"])
-
-        # Get booking and verify it belongs to this trainer
-        cursor.execute(
-            """
-            SELECT pb.id, pb.status, u.name as member_name, pb.trainer_id
-            FROM pt_bookings pb
-            JOIN users u ON pb.user_id = u.id
-            WHERE pb.id = %s AND pb.status = 'booked'
-            """,
-            (booking_id,),
-        )
-        booking = cursor.fetchone()
-
-        if not booking:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
-            )
-
-        if booking["trainer_id"] != trainer_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error_code": "NOT_YOUR_BOOKING", "message": "Booking ini bukan milik Anda"},
-            )
-
-        # Update to attended
-        cursor.execute(
-            """
-            UPDATE pt_bookings
-            SET status = 'attended', attended_at = %s, completed_by = %s, updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), auth["user_id"], datetime.now(), booking_id),
-        )
-
-        conn.commit()
-
-        return {
-            "success": True,
-            "message": f"{booking['member_name']} berhasil ditandai hadir",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"Error marking PT attended: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "MARK_PT_ATTENDED_FAILED", "message": str(e)},
-        )
-    finally:
-        cursor.close()
-        conn.close()
-
-
-@router.post("/pt-bookings/{booking_id}/no-show")
-def mark_pt_no_show(
-    booking_id: int,
-    auth: dict = Depends(verify_bearer_token),
-):
-    """Mark a PT booking as no-show"""
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
-    try:
-        trainer_id = _get_trainer_id(cursor, auth["user_id"])
-
-        # Get booking and verify it belongs to this trainer
-        cursor.execute(
-            """
-            SELECT pb.id, pb.status, u.name as member_name, pb.trainer_id
-            FROM pt_bookings pb
-            JOIN users u ON pb.user_id = u.id
-            WHERE pb.id = %s AND pb.status = 'booked'
-            """,
-            (booking_id,),
-        )
-        booking = cursor.fetchone()
-
-        if not booking:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
-            )
-
-        if booking["trainer_id"] != trainer_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error_code": "NOT_YOUR_BOOKING", "message": "Booking ini bukan milik Anda"},
-            )
-
-        # Update to no_show
-        cursor.execute(
-            """
-            UPDATE pt_bookings
-            SET status = 'no_show', updated_at = %s
-            WHERE id = %s
-            """,
-            (datetime.now(), booking_id),
-        )
-
-        conn.commit()
-
-        return {
-            "success": True,
-            "message": f"{booking['member_name']} ditandai tidak hadir",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"Error marking PT no-show: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "MARK_PT_NO_SHOW_FAILED", "message": str(e)},
-        )
-    finally:
-        cursor.close()
-        conn.close()
+# Catatan: endpoint lama /pt-bookings/{id}/attend & /no-show dihapus (tidak dipakai app).
+# Tandai hadir / no-show PT lewat /api/trainer/pt/bookings/{id}/complete & /no-show.
 
 
 class TrainerScanQRRequest(BaseModel):
@@ -763,21 +640,26 @@ class TrainerScanQRRequest(BaseModel):
 def trainer_scan_qr(
     request: TrainerScanQRRequest,
     auth: dict = Depends(verify_bearer_token),
+    branch_id: Optional[int] = Depends(get_branch_id),
 ):
-    """Trainer scans member QR to mark attendance for class or PT"""
+    """
+    Trainer scans member QR to mark attendance for class or PT.
+    Hanya QR kelas/PT untuk booking milik trainer ini di cabang yang ditugaskan.
+    Tidak pernah melakukan check-in/checkout gym.
+    """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
         trainer_id = _get_trainer_id(cursor, auth["user_id"])
 
-        # Look up token
         cursor.execute(
             """
             SELECT cqt.*, u.name as member_name, u.email as member_email
             FROM checkin_qr_tokens cqt
             JOIN users u ON cqt.user_id = u.id
             WHERE cqt.token = %s
+            FOR UPDATE
             """,
             (request.token,),
         )
@@ -802,218 +684,52 @@ def trainer_scan_qr(
             )
 
         checkin_type = token_row["checkin_type"]
-        booking_id = token_row["booking_id"]
-
-        # Mark token as used
-        cursor.execute(
-            "UPDATE checkin_qr_tokens SET is_used = 1, used_at = %s WHERE id = %s",
-            (datetime.now(), token_row["id"]),
-        )
-
-        # Check if already checked in → auto-detect checkout
-        cursor.execute(
-            """
-            SELECT mc.id, mc.checkin_type, mc.checkin_time
-            FROM member_checkins mc
-            WHERE mc.user_id = %s AND mc.checkout_time IS NULL
-            ORDER BY mc.checkin_time DESC LIMIT 1
-            """,
-            (token_row["user_id"],),
-        )
-        active_checkin = cursor.fetchone()
-
-        if active_checkin:
-            # ── CHECKOUT FLOW ──
-            checkout_time = datetime.now()
-            cursor.execute(
-                "UPDATE member_checkins SET checkout_time = %s WHERE id = %s",
-                (checkout_time, active_checkin["id"]),
-            )
-            conn.commit()
-
-            duration_minutes = int((checkout_time - active_checkin["checkin_time"]).total_seconds() / 60)
-
-            return {
-                "success": True,
-                "message": f"Check-out berhasil untuk {token_row['member_name']}",
-                "data": {
-                    "action": "checkout",
-                    "checkin_type": active_checkin["checkin_type"],
-                    "member_name": token_row["member_name"],
-                    "booking_id": booking_id,
-                    "checkin_time": active_checkin["checkin_time"].isoformat(),
-                    "checkout_time": checkout_time.isoformat(),
-                    "duration_minutes": duration_minutes,
-                },
-            }
-
-        # ── CHECKIN FLOW ──
         if checkin_type not in ("class_only", "pt"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "INVALID_TYPE", "message": "QR ini untuk check-in gym, bukan untuk kelas/PT. Gunakan scan di CMS."},
+                detail={
+                    "error_code": "INVALID_TYPE",
+                    "message": "QR ini untuk check-in/check-out gym, bukan untuk kelas/PT. Scan di meja staff (CMS).",
+                },
             )
 
-        if not booking_id:
+        # Lokasi scan: bila trainer memilih cabang, booking harus di cabang itu
+        scanner_branch_id = branch_id
+
+        cursor.execute(
+            "UPDATE checkin_qr_tokens SET is_used = 1, used_at = %s WHERE id = %s AND is_used = 0",
+            (datetime.now(), token_row["id"]),
+        )
+        if cursor.rowcount != 1:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "NO_BOOKING", "message": "QR token tidak memiliki booking_id"},
+                detail={"error_code": "QR_TOKEN_USED", "message": "QR code sudah digunakan"},
             )
 
-        response_data = {
-            "checkin_type": checkin_type,
-            "member_name": token_row["member_name"],
-            "booking_id": booking_id,
-        }
+        data = checkin_service.process_qr_attendance(
+            cursor, token_row, actor_user_id=auth["user_id"],
+            scanner_branch_id=scanner_branch_id, trainer_id=trainer_id,
+        )
 
-        if checkin_type == "class_only":
-            # Verify booking belongs to trainer's class
-            cursor.execute(
-                """
-                SELECT cb.id, cb.status, cb.schedule_id, cb.class_date,
-                       cs.trainer_id, cs.start_time, cs.end_time,
-                       ct.name as class_name
-                FROM class_bookings cb
-                JOIN class_schedules cs ON cb.schedule_id = cs.id
-                JOIN class_types ct ON cs.class_type_id = ct.id
-                WHERE cb.id = %s AND cb.user_id = %s AND cb.status = 'booked'
-                """,
-                (booking_id, token_row["user_id"]),
-            )
-            booking = cursor.fetchone()
-
-            if not booking:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan atau sudah diproses"},
-                )
-
-            if booking["trainer_id"] != trainer_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"error_code": "NOT_YOUR_CLASS", "message": "Booking ini bukan untuk kelas Anda"},
-                )
-
-            # Check timing setting
-            cursor.execute(
-                "SELECT `value` FROM settings WHERE `key` = 'class_checkin_before_minutes'"
-            )
-            setting_row = cursor.fetchone()
-            before_minutes = int(setting_row["value"]) if setting_row else 0
-
-            if before_minutes > 0:
-                now = datetime.now()
-                start_time = booking["start_time"]
-                if hasattr(start_time, "total_seconds"):
-                    total_sec = int(start_time.total_seconds())
-                    start_hour = total_sec // 3600
-                    start_minute = (total_sec % 3600) // 60
-                else:
-                    parts = str(start_time).split(":")
-                    start_hour = int(parts[0])
-                    start_minute = int(parts[1])
-
-                class_date = booking["class_date"]
-                if isinstance(class_date, str):
-                    class_date = datetime.strptime(class_date, "%Y-%m-%d").date()
-                class_start = datetime(class_date.year, class_date.month, class_date.day, start_hour, start_minute)
-                earliest = class_start - timedelta(minutes=before_minutes)
-
-                if now < earliest:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={
-                            "error_code": "TOO_EARLY",
-                            "message": f"Scan bisa dilakukan mulai {before_minutes} menit sebelum kelas ({start_hour:02d}:{start_minute:02d})",
-                        },
-                    )
-
-            # Mark attended
-            cursor.execute(
-                "UPDATE class_bookings SET status = 'attended', attended_at = %s, completed_by = %s WHERE id = %s",
-                (datetime.now(), auth["user_id"], booking_id),
-            )
-
-            response_data["class_name"] = booking["class_name"]
-
-        elif checkin_type == "pt":
-            # Verify PT booking belongs to this trainer
-            cursor.execute(
-                """
-                SELECT pb.id, pb.status, pb.trainer_id, pb.booking_date,
-                       pb.start_time, pb.end_time, pb.member_pt_session_id,
-                       u.name as member_name
-                FROM pt_bookings pb
-                JOIN users u ON pb.user_id = u.id
-                WHERE pb.id = %s AND pb.user_id = %s AND pb.status = 'booked'
-                """,
-                (booking_id, token_row["user_id"]),
-            )
-            pt_booking = cursor.fetchone()
-
-            if not pt_booking:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking PT tidak ditemukan atau sudah diproses"},
-                )
-
-            if pt_booking["trainer_id"] != trainer_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"error_code": "NOT_YOUR_BOOKING", "message": "Booking PT ini bukan milik Anda"},
-                )
-
-            # Check timing setting
-            cursor.execute(
-                "SELECT `value` FROM settings WHERE `key` = 'pt_checkin_before_minutes'"
-            )
-            setting_row = cursor.fetchone()
-            before_minutes = int(setting_row["value"]) if setting_row else 0
-
-            if before_minutes > 0:
-                now = datetime.now()
-                start_time = pt_booking["start_time"]
-                if hasattr(start_time, "total_seconds"):
-                    total_sec = int(start_time.total_seconds())
-                    start_hour = total_sec // 3600
-                    start_minute = (total_sec % 3600) // 60
-                else:
-                    parts = str(start_time).split(":")
-                    start_hour = int(parts[0])
-                    start_minute = int(parts[1])
-
-                booking_date = pt_booking["booking_date"]
-                if isinstance(booking_date, str):
-                    booking_date = datetime.strptime(booking_date, "%Y-%m-%d").date()
-                session_start = datetime(booking_date.year, booking_date.month, booking_date.day, start_hour, start_minute)
-                earliest = session_start - timedelta(minutes=before_minutes)
-
-                if now < earliest:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={
-                            "error_code": "TOO_EARLY",
-                            "message": f"Scan bisa dilakukan mulai {before_minutes} menit sebelum sesi PT ({start_hour:02d}:{start_minute:02d})",
-                        },
-                    )
-
-            # Mark attended
-            cursor.execute(
-                "UPDATE pt_bookings SET status = 'attended', attended_at = %s, completed_by = %s, updated_at = %s WHERE id = %s",
-                (datetime.now(), auth["user_id"], datetime.now(), booking_id),
+        # Trainer hanya boleh mencatat di cabang yang ditugaskan
+        trainer_branches = checkin_service.get_trainer_branch_ids(cursor, trainer_id)
+        cursor.execute("SELECT branch_id FROM member_checkins WHERE id = %s", (data["checkin_id"],))
+        booking_branch = cursor.fetchone()["branch_id"]
+        if trainer_branches and booking_branch not in trainer_branches:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error_code": "NOT_YOUR_BRANCH", "message": "Booking ini di cabang yang tidak ditugaskan untuk Anda"},
             )
 
         conn.commit()
 
-        response_data["action"] = "checkin"
-
-        return {
-            "success": True,
-            "message": f"Kehadiran {token_row['member_name']} berhasil dicatat",
-            "data": response_data,
-        }
+        message = f"Kehadiran {token_row['member_name']} berhasil dicatat"
+        if data.get("gym_checked_in"):
+            message += " (member masih check-in di gym)"
+        return {"success": True, "message": message, "data": data}
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()

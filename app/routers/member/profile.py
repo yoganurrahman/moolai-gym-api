@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, Field, EmailStr
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token
+from app.middleware import verify_bearer_token, assert_can_set_own_default_branch
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +188,10 @@ def set_default_branch(request: SetDefaultBranchRequest, auth: dict = Depends(ve
                     detail={"error_code": "BRANCH_NOT_FOUND", "message": "Cabang tidak ditemukan atau tidak aktif"},
                 )
 
+        # Staff tidak boleh memindahkan cabangnya sendiri (cabang = cakupan
+        # akses); trainer hanya ke cabang yang ditugaskan.
+        assert_can_set_own_default_branch(cursor, auth["user_id"], request.branch_id)
+
         cursor.execute(
             "UPDATE users SET default_branch_id = %s, updated_at = %s WHERE id = %s",
             (request.branch_id, datetime.now(), auth["user_id"]),
@@ -241,9 +245,10 @@ def get_branches(auth: dict = Depends(verify_bearer_token)):
                    COALESCE(ci.currently_in, 0) as currently_in
             FROM branches b
             LEFT JOIN (
+                -- "Sedang di gym" = check-in gym yang belum checkout (kelas/PT tidak dihitung)
                 SELECT branch_id, COUNT(*) as currently_in
                 FROM member_checkins
-                WHERE checkout_time IS NULL
+                WHERE checkin_type = 'gym' AND checkout_time IS NULL
                 GROUP BY branch_id
             ) ci ON ci.branch_id = b.id
             WHERE b.is_active = 1

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission, require_branch_id
+from app.tasks.membership_ops import unfreeze_membership_row
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,10 @@ router = APIRouter(prefix="/memberships", tags=["CMS - Memberships"])
 
 class FreezeMembershipRequest(BaseModel):
     freeze_until: date
+    reason: Optional[str] = None
+
+
+class CancelMembershipRequest(BaseModel):
     reason: Optional[str] = None
 
 
@@ -43,6 +48,55 @@ def generate_transaction_code(branch_code: str = ""):
     """Generate unique transaction code with branch code"""
     prefix = f"TRX-{branch_code}-" if branch_code else "TRX-"
     return f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
+
+
+def cancel_membership_class_bookings(cursor, membership_id: int, reason: str,
+                                     until_date: Optional[date] = None, refund_quota: bool = False) -> int:
+    """
+    Batalkan booking kelas 'booked' yang memakai membership ini dan belum dimulai
+    (class_date + start_time >= sekarang). Jika until_date diisi, hanya booking dengan
+    class_date < until_date (periode freeze). Jika refund_quota, class_remaining
+    dikembalikan (membership akan aktif lagi setelah freeze). Return jumlah booking.
+    """
+    now = datetime.now()
+    params = [membership_id, now]
+    until_sql = ""
+    if until_date:
+        until_sql = "AND cb.class_date < %s"
+        params.append(until_date)
+    cursor.execute(
+        f"""
+        SELECT cb.id FROM class_bookings cb
+        JOIN class_schedules cs ON cs.id = cb.schedule_id
+        WHERE cb.membership_id = %s AND cb.access_type = 'membership'
+          AND cb.status = 'booked'
+          AND TIMESTAMP(cb.class_date, cs.start_time) >= %s
+          {until_sql}
+        FOR UPDATE
+        """,
+        params,
+    )
+    ids = [r["id"] for r in cursor.fetchall()]
+    cancelled = 0
+    for bid in ids:
+        cursor.execute(
+            """
+            UPDATE class_bookings
+            SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
+            WHERE id = %s AND status = 'booked'
+            """,
+            (now, reason[:255], now, bid),
+        )
+        cancelled += cursor.rowcount
+    if refund_quota and cancelled:
+        cursor.execute(
+            """
+            UPDATE member_memberships SET class_remaining = class_remaining + %s
+            WHERE id = %s AND class_remaining IS NOT NULL
+            """,
+            (cancelled, membership_id),
+        )
+    return cancelled
 
 
 # ============== Endpoints ==============
@@ -256,22 +310,20 @@ def create_membership(
                 detail={"error_code": "PACKAGE_NOT_FOUND", "message": "Paket tidak ditemukan"},
             )
 
-        # Check if user already has active membership
+        # Decision #2: jika user masih punya membership aktif/frozen, membership baru
+        # TIDAK diblokir tetapi diperpanjang — mulai sehari setelah end_date terakhir.
+        # Lock baris membership user agar dua pembuatan bersamaan tidak overlap.
         cursor.execute(
             """
-            SELECT id FROM member_memberships
-            WHERE user_id = %s AND status = 'active'
+            SELECT id, end_date FROM member_memberships
+            WHERE user_id = %s AND status IN ('active', 'frozen')
+            FOR UPDATE
             """,
             (request.user_id,),
         )
-        if cursor.fetchone():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "ACTIVE_MEMBERSHIP_EXISTS",
-                    "message": "User sudah memiliki membership aktif",
-                },
-            )
+        existing_end_dates = [r["end_date"] for r in cursor.fetchall() if r["end_date"]]
+        latest_end = max(existing_end_dates) if existing_end_dates else None
+        is_extension = bool(latest_end and latest_end >= date.today())
 
         # Get tax settings
         cursor.execute("SELECT `key`, `value` FROM settings WHERE `key` IN ('tax_enabled', 'tax_percentage')")
@@ -338,8 +390,8 @@ def create_membership(
             ),
         )
 
-        # Calculate dates
-        start_date = date.today()
+        # Calculate dates (extend: mulai sehari setelah membership terakhir berakhir)
+        start_date = latest_end + timedelta(days=1) if is_extension else date.today()
         end_date = None
         visit_remaining = None
 
@@ -377,8 +429,13 @@ def create_membership(
 
         return {
             "success": True,
-            "message": f"Membership berhasil dibuat untuk {user['name']}",
+            "message": (
+                f"Membership berhasil dibuat untuk {user['name']} "
+                f"(perpanjangan, mulai {start_date.strftime('%d-%m-%Y')})"
+                if is_extension else f"Membership berhasil dibuat untuk {user['name']}"
+            ),
             "data": {
+                "is_extension": is_extension,
                 "membership_id": membership_id,
                 "membership_code": membership_code,
                 "transaction_id": transaction_id,
@@ -418,9 +475,16 @@ def freeze_membership(
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Check membership
+        today = date.today()
+        if request.freeze_until <= today:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "INVALID_DATE", "message": "Tanggal akhir freeze harus setelah hari ini"},
+            )
+
+        # Check membership (lock)
         cursor.execute(
-            "SELECT * FROM member_memberships WHERE id = %s AND status = 'active'",
+            "SELECT * FROM member_memberships WHERE id = %s AND status = 'active' FOR UPDATE",
             (membership_id,),
         )
         membership = cursor.fetchone()
@@ -431,20 +495,49 @@ def freeze_membership(
                 detail={"error_code": "MEMBERSHIP_NOT_FOUND", "message": "Membership aktif tidak ditemukan"},
             )
 
-        # Freeze
+        if membership["start_date"] > today:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "MEMBERSHIP_NOT_STARTED", "message": "Membership belum dimulai, tidak bisa dibekukan"},
+            )
+        if membership["end_date"] and membership["end_date"] < today:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "MEMBERSHIP_ENDED", "message": "Membership sudah berakhir"},
+            )
+
+        # Freeze (guarded update)
         cursor.execute(
             """
             UPDATE member_memberships
             SET status = 'frozen', frozen_at = %s, frozen_until = %s, freeze_reason = %s, updated_at = %s
-            WHERE id = %s
+            WHERE id = %s AND status = 'active'
             """,
             (datetime.now(), request.freeze_until, request.reason, datetime.now(), membership_id),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "MEMBERSHIP_CHANGED", "message": "Status membership berubah, silakan muat ulang"},
+            )
+
+        # Batalkan booking kelas (pakai membership ini) di dalam periode freeze; kuota kelas dikembalikan
+        cancelled_bookings = cancel_membership_class_bookings(
+            cursor, membership_id,
+            reason=f"Membership dibekukan sampai {request.freeze_until.strftime('%d-%m-%Y')}",
+            until_date=request.freeze_until,
+            refund_quota=True,
         )
         conn.commit()
 
         return {
             "success": True,
             "message": "Membership berhasil dibekukan",
+            "data": {
+                "frozen_until": str(request.freeze_until),
+                "cancelled_bookings": cancelled_bookings,
+            },
         }
 
     except HTTPException:
@@ -470,9 +563,9 @@ def unfreeze_membership(membership_id: int, auth: dict = Depends(verify_bearer_t
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Check membership
+        # Check membership (lock)
         cursor.execute(
-            "SELECT * FROM member_memberships WHERE id = %s AND status = 'frozen'",
+            "SELECT * FROM member_memberships WHERE id = %s AND status = 'frozen' FOR UPDATE",
             (membership_id,),
         )
         membership = cursor.fetchone()
@@ -483,24 +576,16 @@ def unfreeze_membership(membership_id: int, auth: dict = Depends(verify_bearer_t
                 detail={"error_code": "MEMBERSHIP_NOT_FOUND", "message": "Membership frozen tidak ditemukan"},
             )
 
-        # Calculate new end date (add frozen days back)
-        frozen_days = 0
-        if membership["frozen_at"] and membership["end_date"]:
-            frozen_days = (date.today() - membership["frozen_at"].date()).days
-            new_end_date = membership["end_date"] + timedelta(days=frozen_days)
-        else:
-            new_end_date = membership["end_date"]
-
-        # Unfreeze
-        cursor.execute(
-            """
-            UPDATE member_memberships
-            SET status = 'active', end_date = %s, frozen_at = NULL, frozen_until = NULL,
-                freeze_reason = NULL, updated_at = %s
-            WHERE id = %s
-            """,
-            (new_end_date, datetime.now(), membership_id),
-        )
+        # Perpanjangan = hari freeze aktual, dibatasi frozen_until - frozen_at
+        res = unfreeze_membership_row(cursor, membership, date.today())
+        if not res["updated"]:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "MEMBERSHIP_CHANGED", "message": "Status membership berubah, silakan muat ulang"},
+            )
+        frozen_days = res["frozen_days"]
+        new_end_date = res["new_end_date"]
         conn.commit()
 
         return {
@@ -509,6 +594,7 @@ def unfreeze_membership(membership_id: int, auth: dict = Depends(verify_bearer_t
             "data": {
                 "new_end_date": str(new_end_date) if new_end_date else None,
                 "frozen_days_added": frozen_days,
+                "queued_memberships_shifted": res["shifted"],
             },
         }
 
@@ -527,8 +613,12 @@ def unfreeze_membership(membership_id: int, auth: dict = Depends(verify_bearer_t
 
 
 @router.post("/{membership_id}/cancel")
-def cancel_membership(membership_id: int, auth: dict = Depends(verify_bearer_token)):
-    """Cancel a membership"""
+def cancel_membership(
+    membership_id: int,
+    request: Optional[CancelMembershipRequest] = None,
+    auth: dict = Depends(verify_bearer_token),
+):
+    """Cancel a membership (juga membatalkan booking kelas mendatang yang memakai membership ini)"""
     check_permission(auth, "member.update")
 
     conn = get_db_connection()
@@ -537,7 +627,7 @@ def cancel_membership(membership_id: int, auth: dict = Depends(verify_bearer_tok
     try:
         # Check membership
         cursor.execute(
-            "SELECT * FROM member_memberships WHERE id = %s AND status IN ('active', 'frozen')",
+            "SELECT * FROM member_memberships WHERE id = %s AND status IN ('active', 'frozen') FOR UPDATE",
             (membership_id,),
         )
         membership = cursor.fetchone()
@@ -548,20 +638,36 @@ def cancel_membership(membership_id: int, auth: dict = Depends(verify_bearer_tok
                 detail={"error_code": "MEMBERSHIP_NOT_FOUND", "message": "Membership tidak ditemukan"},
             )
 
-        # Cancel
+        reason = (request.reason.strip() if request and request.reason else "") or "Dibatalkan oleh admin"
+
+        # Cancel (guarded update)
         cursor.execute(
             """
             UPDATE member_memberships
-            SET status = 'cancelled', cancelled_at = %s, updated_at = %s
-            WHERE id = %s
+            SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s,
+                auto_renew = 0, updated_at = %s
+            WHERE id = %s AND status IN ('active', 'frozen')
             """,
-            (datetime.now(), datetime.now(), membership_id),
+            (datetime.now(), reason[:255], datetime.now(), membership_id),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "MEMBERSHIP_CHANGED", "message": "Status membership berubah, silakan muat ulang"},
+            )
+
+        # Batalkan booking kelas mendatang yang memakai membership ini (tanpa refund:
+        # membership sudah tidak berlaku)
+        cancelled_bookings = cancel_membership_class_bookings(
+            cursor, membership_id, reason="Membership dibatalkan",
         )
         conn.commit()
 
         return {
             "success": True,
             "message": "Membership berhasil dibatalkan",
+            "data": {"cancelled_bookings": cancelled_bookings},
         }
 
     except HTTPException:

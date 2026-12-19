@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, require_branch_id
+from app.services import checkin_service
 
 logger = logging.getLogger(__name__)
 
@@ -22,210 +23,25 @@ QR_TOKEN_TTL_SECONDS = 60  # QR token expires after 1 minute
 # ============== Request Models ==============
 
 class GenerateQRRequest(BaseModel):
-    checkin_type: str  # 'gym' or 'class_only'
-    booking_id: Optional[int] = None  # Required if checkin_type == 'class_only'
+    checkin_type: str  # 'gym', 'class_only' or 'pt'
+    booking_id: Optional[int] = None  # Required if checkin_type in ('class_only', 'pt')
 
 
 # ============== Endpoints ==============
 
 @router.post("/scan")
-def scan_checkin(branch_id: int = Depends(require_branch_id), auth: dict = Depends(verify_bearer_token)):
-    """Check-in member via QR scan"""
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
-    try:
-        user_id = auth["user_id"]
-
-        # Get active membership
-        cursor.execute(
-            """
-            SELECT mm.*, mp.name as package_name, mp.package_type
-            FROM member_memberships mm
-            JOIN membership_packages mp ON mm.package_id = mp.id
-            WHERE mm.user_id = %s AND mm.status = 'active'
-            ORDER BY mm.created_at DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
-        membership = cursor.fetchone()
-
-        # Determine checkin type and access source
-        checkin_type = None
-        checkin_membership_id = None
-        checkin_class_pass_id = None
-
-        if membership:
-            # Check if membership expired
-            if membership["end_date"] and membership["end_date"] < date.today():
-                # Update status to expired
-                cursor.execute(
-                    "UPDATE member_memberships SET status = 'expired', updated_at = %s WHERE id = %s",
-                    (datetime.now(), membership["id"]),
-                )
-                conn.commit()
-                membership = None  # Treat as no membership
-            elif membership["package_type"] == "visit":
-                if not membership["visit_remaining"] or membership["visit_remaining"] <= 0:
-                    membership = None  # No visits left, check class pass
-                else:
-                    checkin_type = "gym"
-                    checkin_membership_id = membership["id"]
-            else:
-                checkin_type = "gym"
-                checkin_membership_id = membership["id"]
-
-        # If no valid membership, check for class pass (class-only check-in)
-        if not checkin_type:
-            cursor.execute(
-                """
-                SELECT mcp.*, cpt.name as pass_name
-                FROM member_class_passes mcp
-                JOIN class_packages cpt ON mcp.class_package_id = cpt.id
-                WHERE mcp.user_id = %s AND mcp.status = 'active' AND mcp.remaining_classes > 0
-                  AND (mcp.expire_date IS NULL OR mcp.expire_date >= %s)
-                ORDER BY mcp.expire_date ASC
-                LIMIT 1
-                """,
-                (user_id, date.today()),
-            )
-            class_pass = cursor.fetchone()
-
-            if class_pass:
-                checkin_type = "class_only"
-                checkin_class_pass_id = class_pass["id"]
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "NO_ACTIVE_MEMBERSHIP",
-                        "message": "Anda tidak memiliki membership aktif atau class pass yang valid",
-                    },
-                )
-
-        # Check if already checked in (no checkout yet)
-        cursor.execute(
-            """
-            SELECT * FROM member_checkins
-            WHERE user_id = %s AND checkout_time IS NULL
-            ORDER BY checkin_time DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
-        open_checkin = cursor.fetchone()
-
-        if open_checkin:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "ALREADY_CHECKED_IN",
-                    "message": "Anda sudah check-in. Silakan check-out terlebih dahulu.",
-                },
-            )
-
-        # Get cooldown setting
-        cursor.execute("SELECT value FROM settings WHERE `key` = 'checkin_cooldown_minutes'")
-        setting = cursor.fetchone()
-        cooldown_minutes = int(setting["value"]) if setting else 60
-
-        # Check cooldown period
-        cursor.execute(
-            """
-            SELECT * FROM member_checkins
-            WHERE user_id = %s AND checkout_time IS NOT NULL AND checkout_time <= NOW() AND checkin_time > %s
-            ORDER BY checkin_time DESC
-            LIMIT 1
-            """,
-            (user_id, datetime.now() - timedelta(minutes=cooldown_minutes)),
-        )
-        recent_checkin = cursor.fetchone()
-
-        if recent_checkin:
-            next_checkin_time = recent_checkin["checkout_time"] + timedelta(minutes=cooldown_minutes)
-            if datetime.now() < next_checkin_time:
-                remaining_minutes = int((next_checkin_time - datetime.now()).total_seconds() / 60)
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "CHECKIN_COOLDOWN",
-                        "message": f"Anda baru saja check-in. Coba lagi dalam {remaining_minutes} menit.",
-                    },
-                )
-
-        # Create check-in
-        cursor.execute(
-            """
-            INSERT INTO member_checkins
-            (branch_id, user_id, checkin_type, membership_id, class_pass_id, checkin_time, checkin_method, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (branch_id, user_id, checkin_type, checkin_membership_id, checkin_class_pass_id,
-             datetime.now(), "qr_code", datetime.now()),
-        )
-        checkin_id = cursor.lastrowid
-
-        # Deduct visit for visit-based membership
-        new_visit_remaining = None
-        if checkin_type == "gym" and membership and membership["package_type"] == "visit":
-            cursor.execute(
-                """
-                UPDATE member_memberships
-                SET visit_remaining = visit_remaining - 1, updated_at = %s
-                WHERE id = %s
-                """,
-                (datetime.now(), membership["id"]),
-            )
-            new_visit_remaining = membership["visit_remaining"] - 1
-
-        conn.commit()
-
-        # Build response based on checkin type
-        if checkin_type == "gym":
-            return {
-                "success": True,
-                "message": "Check-in berhasil",
-                "data": {
-                    "checkin_id": checkin_id,
-                    "checkin_type": "gym",
-                    "checkin_time": datetime.now().isoformat(),
-                    "membership": {
-                        "code": membership["membership_code"],
-                        "package": membership["package_name"],
-                        "end_date": str(membership["end_date"]) if membership["end_date"] else None,
-                        "visit_remaining": new_visit_remaining,
-                    },
-                },
-            }
-        else:
-            return {
-                "success": True,
-                "message": "Check-in kelas berhasil",
-                "data": {
-                    "checkin_id": checkin_id,
-                    "checkin_type": "class_only",
-                    "checkin_time": datetime.now().isoformat(),
-                    "class_pass": {
-                        "id": class_pass["id"],
-                        "name": class_pass["pass_name"],
-                        "remaining_classes": class_pass["remaining_classes"],
-                    },
-                },
-            }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"Error during check-in: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "CHECKIN_FAILED", "message": str(e)},
-        )
-    finally:
-        cursor.close()
-        conn.close()
+def scan_checkin(auth: dict = Depends(verify_bearer_token)):
+    """
+    DINONAKTIFKAN: self check-in tanpa staff tidak diizinkan.
+    Check-in gym harus lewat QR (generate-qr) yang di-scan staff di CMS.
+    """
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "error_code": "SELF_CHECKIN_DISABLED",
+            "message": "Check-in mandiri tidak tersedia. Tunjukkan QR check-in ke staff gym.",
+        },
+    )
 
 
 @router.post("/generate-qr")
@@ -234,7 +50,11 @@ def generate_qr_token(
     branch_id: int = Depends(require_branch_id),
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Generate a QR token for check-in (expires in 1 minute)"""
+    """
+    Generate a QR token (expires in 1 minute).
+    - gym: check-in gym, atau check-out bila member masih check-in gym.
+    - class_only / pt: SELALU kehadiran booking (tidak pernah checkout gym).
+    """
     if request.checkin_type not in ("gym", "class_only", "pt"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -246,181 +66,34 @@ def generate_qr_token(
 
     try:
         user_id = auth["user_id"]
+        open_gym = checkin_service.get_open_gym_checkin(cursor, user_id)
+        is_checkout = False
+        message = None
 
-        # Check if already checked in (for checkout-via-QR)
-        cursor.execute(
-            "SELECT id, checkin_type FROM member_checkins WHERE user_id = %s AND checkout_time IS NULL",
-            (user_id,),
-        )
-        active_checkin = cursor.fetchone()
-        is_checkout = active_checkin is not None
-
-        if not is_checkout:
-            # ── CHECKIN: validate membership/booking ──
-            if request.checkin_type == "gym":
-                # Validate active membership
-                cursor.execute(
-                    """
-                    SELECT mm.*, mp.name as package_name, mp.package_type
-                    FROM member_memberships mm
-                    JOIN membership_packages mp ON mm.package_id = mp.id
-                    WHERE mm.user_id = %s AND mm.status = 'active'
-                    ORDER BY mm.created_at DESC
-                    LIMIT 1
-                    """,
-                    (user_id,),
+        if request.checkin_type == "gym":
+            if open_gym:
+                # QR gym saat masih di dalam → checkout
+                is_checkout = True
+                message = "Tunjukkan QR ini ke staff untuk check-out"
+            else:
+                # Validasi awal (divalidasi ulang saat scan)
+                checkin_service.check_cooldown(cursor, user_id, "Anda")
+                checkin_service.find_valid_membership(cursor, user_id, subject="Anda")
+        else:
+            if not request.booking_id:
+                label = "kelas" if request.checkin_type == "class_only" else "PT"
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "BOOKING_REQUIRED", "message": f"booking_id wajib untuk check-in {label}"},
                 )
-                membership = cursor.fetchone()
-
-                if not membership:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "NO_ACTIVE_MEMBERSHIP", "message": "Anda tidak memiliki membership aktif"},
-                    )
-
-                if membership["end_date"] and membership["end_date"] < date.today():
-                    cursor.execute(
-                        "UPDATE member_memberships SET status = 'expired', updated_at = %s WHERE id = %s",
-                        (datetime.now(), membership["id"]),
-                    )
-                    conn.commit()
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "MEMBERSHIP_EXPIRED", "message": "Membership Anda sudah expired"},
-                    )
-
-                if membership["package_type"] == "visit":
-                    if not membership["visit_remaining"] or membership["visit_remaining"] <= 0:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail={"error_code": "NO_VISITS_LEFT", "message": "Sisa visit Anda sudah habis"},
-                        )
-
-            elif request.checkin_type == "class_only":
-                # Validate booking
-                if not request.booking_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "BOOKING_REQUIRED", "message": "booking_id wajib untuk check-in kelas"},
-                    )
-
-                cursor.execute(
-                    """
-                    SELECT cb.*, cs.start_time, ct.name as class_name
-                    FROM class_bookings cb
-                    JOIN class_schedules cs ON cb.schedule_id = cs.id
-                    JOIN class_types ct ON cs.class_type_id = ct.id
-                    WHERE cb.id = %s AND cb.user_id = %s AND cb.status = 'booked'
-                    """,
-                    (request.booking_id, user_id),
-                )
-                booking = cursor.fetchone()
-
-                if not booking:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan atau sudah dibatalkan"},
-                    )
-
-                # Check class_date is today
-                if booking["class_date"] != date.today():
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "NOT_TODAY", "message": "Check-in hanya bisa dilakukan pada hari kelas"},
-                    )
-
-                # Check time restriction from settings
-                cursor.execute(
-                    "SELECT `value` FROM settings WHERE `key` = 'class_checkin_before_minutes'"
-                )
-                setting_row = cursor.fetchone()
-                before_minutes = int(setting_row["value"]) if setting_row else 0
-
-                if before_minutes > 0:
-                    now = datetime.now()
-                    start_time = booking["start_time"]
-                    if isinstance(start_time, timedelta):
-                        total_seconds = int(start_time.total_seconds())
-                        start_hour = total_seconds // 3600
-                        start_minute = (total_seconds % 3600) // 60
-                    else:
-                        start_hour = start_time.hour
-                        start_minute = start_time.minute
-
-                    class_start = datetime(now.year, now.month, now.day, start_hour, start_minute)
-                    earliest_checkin = class_start - timedelta(minutes=before_minutes)
-
-                    if now < earliest_checkin:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail={
-                                "error_code": "TOO_EARLY",
-                                "message": f"Check-in bisa dilakukan mulai {before_minutes} menit sebelum kelas ({start_hour:02d}:{start_minute:02d})",
-                            },
-                        )
-                # else: 0 = check-in allowed anytime on class day
-
-            elif request.checkin_type == "pt":
-                # Validate PT booking
-                if not request.booking_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "BOOKING_REQUIRED", "message": "booking_id wajib untuk check-in PT"},
-                    )
-
-                cursor.execute(
-                    """
-                    SELECT pb.*, u.name as trainer_name
-                    FROM pt_bookings pb
-                    JOIN users u ON pb.trainer_id = u.id
-                    WHERE pb.id = %s AND pb.user_id = %s AND pb.status = 'booked'
-                    """,
-                    (request.booking_id, user_id),
-                )
-                pt_booking = cursor.fetchone()
-
-                if not pt_booking:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking PT tidak ditemukan atau sudah dibatalkan"},
-                    )
-
-                # Check booking_date is today
-                if pt_booking["booking_date"] != date.today():
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={"error_code": "NOT_TODAY", "message": "Check-in hanya bisa dilakukan pada hari booking PT"},
-                    )
-
-                # Check time restriction from settings
-                cursor.execute(
-                    "SELECT `value` FROM settings WHERE `key` = 'pt_checkin_before_minutes'"
-                )
-                setting_row = cursor.fetchone()
-                before_minutes = int(setting_row["value"]) if setting_row else 0
-
-                if before_minutes > 0:
-                    now = datetime.now()
-                    start_time = pt_booking["start_time"]
-                    if isinstance(start_time, timedelta):
-                        total_seconds = int(start_time.total_seconds())
-                        start_hour = total_seconds // 3600
-                        start_minute = (total_seconds % 3600) // 60
-                    else:
-                        start_hour = start_time.hour
-                        start_minute = start_time.minute
-
-                    pt_start = datetime(now.year, now.month, now.day, start_hour, start_minute)
-                    earliest_checkin = pt_start - timedelta(minutes=before_minutes)
-
-                    if now < earliest_checkin:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail={
-                                "error_code": "TOO_EARLY",
-                                "message": f"Check-in bisa dilakukan mulai {before_minutes} menit sebelum sesi PT ({start_hour:02d}:{start_minute:02d})",
-                            },
-                        )
+            if request.checkin_type == "class_only":
+                checkin_service.validate_class_attendance(cursor, request.booking_id, user_id)
+                label = "kelas"
+            else:
+                checkin_service.validate_pt_attendance(cursor, request.booking_id, user_id)
+                label = "PT"
+            if open_gym:
+                message = f"Kamu masih check-in di gym — check-in {label} tetap tercatat"
 
         # Invalidate existing unused tokens for this user
         cursor.execute(
@@ -437,18 +110,22 @@ def generate_qr_token(
             INSERT INTO checkin_qr_tokens (user_id, token, checkin_type, booking_id, branch_id, expires_at)
             VALUES (%s, %s, %s, %s, %s, %s)
             """,
-            (user_id, token, request.checkin_type, request.booking_id, branch_id, expires_at),
+            (user_id, token, request.checkin_type,
+             request.booking_id if request.checkin_type != "gym" else None, branch_id, expires_at),
         )
         conn.commit()
 
         return {
             "success": True,
+            "message": message,
             "data": {
                 "token": token,
                 "checkin_type": request.checkin_type,
                 "expires_at": expires_at.isoformat(),
                 "ttl_seconds": QR_TOKEN_TTL_SECONDS,
                 "is_checkout": is_checkout,
+                "gym_checked_in": open_gym is not None,
+                "message": message,
             },
         }
 
@@ -477,7 +154,7 @@ def checkout(auth: dict = Depends(verify_bearer_token)):
         cursor.execute(
             """
             SELECT * FROM member_checkins
-            WHERE user_id = %s AND checkout_time IS NULL
+            WHERE user_id = %s AND checkin_type = 'gym' AND checkout_time IS NULL
             ORDER BY checkin_time DESC
             LIMIT 1
             """,
@@ -497,7 +174,7 @@ def checkout(auth: dict = Depends(verify_bearer_token)):
         # Update checkout time
         checkout_time = datetime.now()
         cursor.execute(
-            "UPDATE member_checkins SET checkout_time = %s WHERE id = %s",
+            "UPDATE member_checkins SET checkout_time = %s WHERE id = %s AND checkout_time IS NULL",
             (checkout_time, checkin["id"]),
         )
         conn.commit()
@@ -545,7 +222,7 @@ def get_checkin_status(auth: dict = Depends(verify_bearer_token)):
             LEFT JOIN member_memberships mm ON mc.membership_id = mm.id
             LEFT JOIN membership_packages mp ON mm.package_id = mp.id
             LEFT JOIN branches br ON mc.branch_id = br.id
-            WHERE mc.user_id = %s AND mc.checkout_time IS NULL
+            WHERE mc.user_id = %s AND mc.checkin_type = 'gym' AND mc.checkout_time IS NULL
             ORDER BY mc.checkin_time DESC
             LIMIT 1
             """,

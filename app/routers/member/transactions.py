@@ -4,7 +4,7 @@ Member Transactions Router - Member's transaction history + self-checkout
 import json
 import logging
 import uuid
-from datetime import datetime, date, timedelta
+from datetime import datetime
 from typing import Optional, List
 
 import os
@@ -14,6 +14,17 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, require_branch_id
+# Mesin harga bersama (single source of truth) — sama persis dengan checkout CMS
+from app.routers.cms.transactions import (
+    price_cart,
+    raise_if_discount_rejected,
+    quote_response,
+    insert_transaction,
+    checkout_response_data,
+    set_read_committed,
+    count_pending_reservations,
+    FAILURE_CANCELLED,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +36,7 @@ router = APIRouter(prefix="/transactions", tags=["Member - Transactions"])
 class MemberCheckoutItem(BaseModel):
     item_type: str = Field(..., pattern=r"^(membership|class_pass|product|pt_package)$")
     item_id: int
-    quantity: int = Field(1, ge=1)
+    quantity: int = Field(1, ge=1, le=100)
     trainer_id: Optional[int] = None  # Required for pt_package
 
 
@@ -37,87 +48,48 @@ class MemberCheckoutRequest(BaseModel):
     voucher_codes: Optional[List[str]] = None
 
 
-# ============== Helper Functions ==============
-
-# Mapping item_type di cart ke applicable_to di promo/voucher
-ITEM_TYPE_TO_APPLICABLE = {
-    "product": "product",
-    "rental": "product",
-    "membership": "membership",
-    "pt_package": "pt",
-    "class_pass": "class",
-}
+class MemberQuoteRequest(BaseModel):
+    items: List[MemberCheckoutItem]
+    payment_method: Optional[str] = None
+    promo_ids: Optional[List[int]] = None
+    voucher_codes: Optional[List[str]] = None
 
 
-def filter_applicable_items(transaction_items, applicable_to, applicable_items_json):
-    """Filter transaction items yang sesuai dengan applicable_to dan applicable_items."""
-    if applicable_to == "all" and not applicable_items_json:
-        return transaction_items
-
-    matched = []
-    applicable_item_ids = None
-    if applicable_items_json:
-        try:
-            applicable_item_ids = json.loads(applicable_items_json) if isinstance(applicable_items_json, str) else applicable_items_json
-        except (json.JSONDecodeError, TypeError):
-            applicable_item_ids = None
-
-    for item in transaction_items:
-        item_applicable = ITEM_TYPE_TO_APPLICABLE.get(item["item_type"], item["item_type"])
-        if applicable_to != "all" and item_applicable != applicable_to:
-            continue
-        if applicable_item_ids and item["item_id"] not in applicable_item_ids:
-            continue
-        matched.append(item)
-
-    return matched
-
-
-def generate_transaction_code(branch_code: str = ""):
-    prefix = f"TRX-{branch_code}-" if branch_code else "TRX-"
-    return f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
-
-
-def get_item_details(cursor, item_type: str, item_id: int, branch_id: int = None):
-    """Get item details based on type"""
-    if item_type == "membership":
-        cursor.execute(
-            "SELECT id, name, price, package_type, duration_days, visit_quota, class_quota FROM membership_packages WHERE id = %s AND is_active = 1",
-            (item_id,),
-        )
-    elif item_type == "class_pass":
-        cursor.execute(
-            "SELECT id, name, price, class_count, valid_days FROM class_packages WHERE id = %s AND is_active = 1",
-            (item_id,),
-        )
-    elif item_type == "product":
-        if branch_id:
-            cursor.execute(
-                """
-                SELECT p.id, p.name, p.price, bps.stock, p.is_rental
-                FROM products p
-                LEFT JOIN branch_product_stock bps ON bps.product_id = p.id AND bps.branch_id = %s
-                WHERE p.id = %s AND p.is_active = 1
-                """,
-                (branch_id, item_id),
-            )
-        else:
-            cursor.execute(
-                "SELECT id, name, price, 0 AS stock, is_rental FROM products WHERE id = %s AND is_active = 1",
-                (item_id,),
-            )
-    elif item_type == "pt_package":
-        cursor.execute(
-            "SELECT id, name, price, session_count, valid_days FROM pt_packages WHERE id = %s AND is_active = 1",
-            (item_id,),
-        )
-    else:
-        return None
-
-    return cursor.fetchone()
+class MemberCancelRequest(BaseModel):
+    reason: Optional[str] = Field(None, max_length=200)
 
 
 # ============== Endpoints ==============
+
+@router.post("/quote")
+def member_quote(
+    request: MemberQuoteRequest,
+    auth: dict = Depends(verify_bearer_token),
+    branch_id: int = Depends(require_branch_id),
+):
+    """Dry-run checkout: total persis sama dengan /checkout (dipakai sheet
+    checkout Shop untuk menampilkan total). Tidak menyimpan apa pun.
+    Promo/voucher yang tidak berlaku dikembalikan di `rejected` beserta alasannya."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        pricing = price_cart(
+            cursor, request.items, branch_id, auth["user_id"],
+            promo_ids=request.promo_ids, voucher_codes=request.voucher_codes,
+        )
+        return {"success": True, "data": quote_response(pricing)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error during member quote: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "QUOTE_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
 
 @router.post("/checkout")
 def member_checkout(
@@ -126,8 +98,8 @@ def member_checkout(
     branch_id: int = Depends(require_branch_id),
 ):
     """
-    Member self-checkout. Creates a transaction for the authenticated member.
-    Supports membership, class_pass, and product items.
+    Member self-checkout. Creates a pending transaction for the authenticated member.
+    Supports membership, class_pass, pt_package and product items.
     """
     if not request.items:
         raise HTTPException(
@@ -139,6 +111,7 @@ def member_checkout(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        set_read_committed(cursor)
         buyer_user_id = auth["user_id"]
 
         # Get branch code
@@ -149,304 +122,36 @@ def member_checkout(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "BRANCH_NOT_FOUND", "message": "Branch tidak ditemukan"},
             )
-        branch_code = branch_row["code"]
 
-        # Get tax settings
-        cursor.execute(
-            "SELECT `key`, `value` FROM settings WHERE `key` IN ('tax_enabled', 'tax_percentage', 'service_charge_enabled', 'service_charge_percentage')"
+        pricing = price_cart(
+            cursor, request.items, branch_id, buyer_user_id,
+            promo_ids=request.promo_ids, voucher_codes=request.voucher_codes, lock=True,
         )
-        settings = {row["key"]: row["value"] for row in cursor.fetchall()}
-        tax_enabled = settings.get("tax_enabled", "false") == "true"
-        tax_percentage = float(settings.get("tax_percentage", "0"))
-        service_charge_enabled = settings.get("service_charge_enabled", "false") == "true"
-        service_charge_percentage = float(settings.get("service_charge_percentage", "0"))
+        raise_if_discount_rejected(pricing)
 
-        # Process items
-        transaction_items = []
-        subtotal = 0
-
-        for item in request.items:
-            item_details = get_item_details(cursor, item.item_type, item.item_id, branch_id=branch_id)
-
-            if not item_details:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail={
-                        "error_code": "ITEM_NOT_FOUND",
-                        "message": f"Item {item.item_type} dengan ID {item.item_id} tidak ditemukan",
-                    },
-                )
-
-            # Check stock for products
-            if item.item_type == "product" and not item_details.get("is_rental"):
-                current_stock = item_details.get("stock") or 0
-                if current_stock < item.quantity:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={
-                            "error_code": "INSUFFICIENT_STOCK",
-                            "message": f"Stok {item_details['name']} tidak mencukupi",
-                        },
-                    )
-
-            # Validate trainer_id for pt_package
-            if item.item_type == "pt_package" and not item.trainer_id:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "TRAINER_REQUIRED",
-                        "message": "Trainer harus dipilih untuk paket PT",
-                    },
-                )
-
-            # Calculate item pricing
-            unit_price = float(item_details["price"])
-            item_total = unit_price * item.quantity
-            item_subtotal = item_total
-            subtotal += item_subtotal
-
-            transaction_items.append({
-                "item_type": item.item_type,
-                "item_id": item.item_id,
-                "item_name": item_details["name"],
-                "quantity": item.quantity,
-                "unit_price": unit_price,
-                "discount_amount": 0,
-                "subtotal": item_subtotal,
-                "details": item_details,
-                "trainer_id": item.trainer_id,  # for pt_package
-            })
-
-        subtotal_after_discount = subtotal
-
-        all_promo_ids = list(request.promo_ids) if request.promo_ids else []
-        all_voucher_codes = list(request.voucher_codes) if request.voucher_codes else []
-
-        # Apply promos (multiple stacking)
-        promo_discount = 0
-        applied_promo_ids = []
-        for pid in all_promo_ids:
-            cursor.execute(
-                """
-                SELECT * FROM promos
-                WHERE id = %s AND is_active = 1
-                AND start_date <= NOW() AND end_date >= NOW()
-                AND (usage_limit IS NULL OR usage_count < usage_limit)
-                """,
-                (pid,),
-            )
-            promo = cursor.fetchone()
-
-            if promo:
-                per_user_limit = promo.get("per_user_limit") or 0
-                if per_user_limit > 0:
-                    cursor.execute(
-                        "SELECT COUNT(*) as cnt FROM discount_usages WHERE discount_type = 'promo' AND discount_id = %s AND user_id = %s",
-                        (promo["id"], buyer_user_id),
-                    )
-                    if cursor.fetchone()["cnt"] >= per_user_limit:
-                        promo = None
-
-            if promo:
-                promo_applicable = promo.get("applicable_to") or "all"
-                matched_items = filter_applicable_items(
-                    transaction_items, promo_applicable, promo.get("applicable_items")
-                )
-
-                if not matched_items and promo_applicable != "all":
-                    continue
-
-                if promo_applicable != "all" or promo.get("applicable_items"):
-                    applicable_subtotal = sum(i["subtotal"] for i in matched_items)
-                else:
-                    applicable_subtotal = subtotal_after_discount
-
-                min_purchase = float(promo.get("min_purchase") or 0)
-                if min_purchase > 0 and applicable_subtotal < min_purchase:
-                    continue
-
-                this_discount = 0
-                if promo["promo_type"] == "percentage":
-                    this_discount = applicable_subtotal * (float(promo["discount_value"]) / 100)
-                    if promo.get("max_discount"):
-                        this_discount = min(this_discount, float(promo["max_discount"]))
-                elif promo["promo_type"] == "fixed":
-                    this_discount = min(float(promo["discount_value"]), applicable_subtotal)
-                elif promo["promo_type"] == "free_item":
-                    cheapest_price = min(i["unit_price"] for i in matched_items) if matched_items else 0
-                    this_discount = min(cheapest_price, applicable_subtotal)
-
-                this_discount = min(this_discount, subtotal_after_discount)
-                promo_discount += this_discount
-                subtotal_after_discount -= this_discount
-                applied_promo_ids.append(promo["id"])
-
-        # Apply vouchers (multiple stacking)
-        voucher_discount = 0
-        applied_voucher_codes = []
-        for vcode in all_voucher_codes:
-            cursor.execute(
-                """
-                SELECT * FROM vouchers
-                WHERE code = %s AND is_active = 1
-                AND start_date <= NOW() AND end_date >= NOW()
-                AND (usage_limit IS NULL OR usage_count < usage_limit)
-                """,
-                (vcode,),
-            )
-            voucher = cursor.fetchone()
-
-            if voucher:
-                if voucher.get("is_single_use"):
-                    cursor.execute(
-                        "SELECT COUNT(*) as cnt FROM discount_usages WHERE discount_type = 'voucher' AND discount_id = %s AND user_id = %s",
-                        (voucher["id"], buyer_user_id),
-                    )
-                    if cursor.fetchone()["cnt"] > 0:
-                        voucher = None
-
-            if not voucher:
-                continue
-
-            voucher_applicable = voucher.get("applicable_to") or "all"
-            matched_items = filter_applicable_items(
-                transaction_items, voucher_applicable, voucher.get("applicable_items")
-            )
-
-            if not matched_items and voucher_applicable != "all":
-                continue
-
-            if voucher_applicable != "all" or voucher.get("applicable_items"):
-                applicable_subtotal = sum(i["subtotal"] for i in matched_items)
-            else:
-                applicable_subtotal = subtotal_after_discount
-
-            this_discount = 0
-            if voucher["voucher_type"] == "percentage":
-                this_discount = applicable_subtotal * (float(voucher["discount_value"]) / 100)
-                if voucher.get("max_discount"):
-                    this_discount = min(this_discount, float(voucher["max_discount"]))
-            elif voucher["voucher_type"] == "free_item":
-                cheapest_price = min(i["unit_price"] for i in matched_items) if matched_items else 0
-                this_discount = min(cheapest_price, applicable_subtotal)
-            else:
-                this_discount = min(float(voucher["discount_value"]), applicable_subtotal)
-
-            this_discount = min(this_discount, subtotal_after_discount)
-            voucher_discount += this_discount
-            subtotal_after_discount -= this_discount
-            applied_voucher_codes.append(voucher["code"])
-
-        # Calculate tax and service charge
-        tax_amount = subtotal_after_discount * (tax_percentage / 100) if tax_enabled else 0
-        service_charge_amount = subtotal_after_discount * (service_charge_percentage / 100) if service_charge_enabled else 0
-        grand_total = subtotal_after_discount + tax_amount + service_charge_amount
-
-        # Create transaction
-        transaction_code = generate_transaction_code(branch_code)
-
-        promo_ids_json = json.dumps(applied_promo_ids) if applied_promo_ids else None
-        voucher_codes_json = json.dumps(applied_voucher_codes) if applied_voucher_codes else None
-
-        cursor.execute(
-            """
-            INSERT INTO transactions
-            (transaction_code, branch_id, user_id, staff_id, customer_name,
-             subtotal, discount_type, discount_value, discount_amount, subtotal_after_discount,
-             tax_percentage, tax_amount, service_charge_percentage, service_charge_amount,
-             grand_total, payment_method, payment_status, paid_amount, paid_at,
-             promo_ids, promo_discount, voucher_codes, voucher_discount, notes, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                transaction_code,
-                branch_id,
-                buyer_user_id,
-                None,  # no staff for self-checkout
-                None,  # not a walk-in
-                subtotal,
-                None,  # no transaction discount
-                0,
-                promo_discount + voucher_discount,
-                subtotal_after_discount,
-                tax_percentage if tax_enabled else 0,
-                tax_amount,
-                service_charge_percentage if service_charge_enabled else 0,
-                service_charge_amount,
-                grand_total,
-                request.payment_method,
-                "pending",
-                0,
-                None,
-                promo_ids_json,
-                promo_discount,
-                voucher_codes_json,
-                voucher_discount,
-                f"Self-checkout (auto_renew={request.auto_renew})" if request.auto_renew else "Self-checkout",
-                datetime.now(),
-            ),
+        transaction_id, transaction_code = insert_transaction(
+            cursor,
+            pricing,
+            branch_id=branch_id,
+            branch_code=branch_row["code"],
+            buyer_user_id=buyer_user_id,
+            staff_id=None,  # no staff for self-checkout
+            payment_method=request.payment_method,
+            notes=f"Self-checkout (auto_renew={request.auto_renew})" if request.auto_renew else "Self-checkout",
+            auto_renew=request.auto_renew,
         )
-        transaction_id = cursor.lastrowid
-
-        # Create transaction items and process each
-        for item in transaction_items:
-            metadata = {"details": {k: v for k, v in item["details"].items() if k not in ["price"]}}
-            if item.get("trainer_id"):
-                metadata["trainer_id"] = item["trainer_id"]
-
-            cursor.execute(
-                """
-                INSERT INTO transaction_items
-                (transaction_id, item_type, item_id, item_name, quantity, unit_price,
-                 discount_type, discount_value, discount_amount, subtotal, metadata, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    transaction_id,
-                    item["item_type"],
-                    item["item_id"],
-                    item["item_name"],
-                    item["quantity"],
-                    item["unit_price"],
-                    None,
-                    0,
-                    0,
-                    item["subtotal"],
-                    json.dumps(metadata),
-                    datetime.now(),
-                ),
-            )
-
-            # Item activation (stock deduct, membership, class pass, PT) happens on CMS approval
+        # Item activation (stock deduct, membership, class pass, PT) happens on CMS approval
 
         conn.commit()
 
         return {
             "success": True,
             "message": "Checkout berhasil, silakan lakukan pembayaran",
-            "data": {
-                "transaction_id": transaction_id,
-                "transaction_code": transaction_code,
-                "subtotal": subtotal,
-                "discount_amount": promo_discount + voucher_discount,
-                "promo_discount": promo_discount,
-                "voucher_discount": voucher_discount,
-                "tax_amount": tax_amount,
-                "service_charge_amount": service_charge_amount,
-                "grand_total": grand_total,
-                "items": [
-                    {
-                        "name": i["item_name"],
-                        "quantity": i["quantity"],
-                        "unit_price": i["unit_price"],
-                        "subtotal": i["subtotal"],
-                    }
-                    for i in transaction_items
-                ],
-            },
+            "data": checkout_response_data(pricing, transaction_id, transaction_code),
         }
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()
@@ -460,6 +165,70 @@ def member_checkout(
         conn.close()
 
 
+@router.post("/{transaction_id}/cancel")
+def cancel_my_transaction(
+    transaction_id: int,
+    request: MemberCancelRequest = MemberCancelRequest(),
+    auth: dict = Depends(verify_bearer_token),
+):
+    """Member membatalkan transaksi PENDING miliknya sendiri.
+    payment_status='failed', failure_type='cancelled' (nilai yang sama dengan
+    kontrak status di migration 20261219_a_transactions.sql). Tidak ada stok /
+    paket yang perlu dikembalikan (baru diproses saat approve) dan reservasi
+    promo/voucher otomatis lepas karena transaksi tidak lagi pending."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT id, payment_status FROM transactions WHERE id = %s AND user_id = %s FOR UPDATE",
+            (transaction_id, auth["user_id"]),
+        )
+        trx = cursor.fetchone()
+        if not trx:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "TRANSACTION_NOT_FOUND", "message": "Transaksi tidak ditemukan"},
+            )
+        if trx["payment_status"] != "pending":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses dan tidak bisa dibatalkan"},
+            )
+
+        reason = (request.reason or "").strip()
+        reason_text = f"Dibatalkan oleh member{': ' + reason if reason else ''}"[:255]
+        now = datetime.now()
+        cursor.execute(
+            """
+            UPDATE transactions
+            SET payment_status = 'failed', failure_type = %s, failure_reason = %s, failed_at = %s,
+                updated_at = %s, notes = CONCAT(IFNULL(notes, ''), %s)
+            WHERE id = %s AND user_id = %s AND payment_status = 'pending'
+            """,
+            (FAILURE_CANCELLED, reason_text, now, now, f"\n[CANCELLED] {reason_text}", transaction_id, auth["user_id"]),
+        )
+        if cursor.rowcount != 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses dan tidak bisa dibatalkan"},
+            )
+        conn.commit()
+        return {"success": True, "message": "Transaksi berhasil dibatalkan"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error cancelling transaction: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "CANCEL_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @router.post("/submit-payment")
 def submit_payment(
     transaction_id: int = Form(...),
@@ -467,9 +236,11 @@ def submit_payment(
     auth: dict = Depends(verify_bearer_token),
 ):
     """
-    Submit payment for pending transaction.
-    For cash: must upload payment proof image.
-    For other methods: can submit without proof.
+    Submit payment for pending transaction ("Saya sudah bayar").
+    - Semua metode boleh melampirkan bukti (JPG/PNG/WebP, maks 5MB).
+    - Tunai: bukti wajib (aturan lama).
+    - Selalu mengisi payment_submitted_at → admin tahu member sudah submit dan
+      transaksi tidak ikut kedaluwarsa otomatis 48 jam.
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -477,7 +248,7 @@ def submit_payment(
     try:
         # Get pending transaction owned by this user
         cursor.execute(
-            "SELECT * FROM transactions WHERE id = %s AND user_id = %s AND payment_status = 'pending'",
+            "SELECT * FROM transactions WHERE id = %s AND user_id = %s AND payment_status = 'pending' FOR UPDATE",
             (transaction_id, auth["user_id"]),
         )
         transaction = cursor.fetchone()
@@ -489,7 +260,7 @@ def submit_payment(
             )
 
         # Cash payment requires proof
-        if transaction["payment_method"] == "cash" and file is None:
+        if transaction["payment_method"] == "cash" and file is None and not transaction.get("payment_proof"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error_code": "PROOF_REQUIRED", "message": "Pembayaran tunai memerlukan bukti pembayaran"},
@@ -520,7 +291,8 @@ def submit_payment(
             proof_dir = os.path.join(upload_dir, "payment_proof")
             os.makedirs(proof_dir, exist_ok=True)
 
-            ext = os.path.splitext(file.filename)[1] if file.filename else ".jpg"
+            ext_map = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+            ext = ext_map.get(file.content_type, ".jpg")
             unique_name = f"{uuid.uuid4().hex}{ext}"
             file_path = os.path.join(proof_dir, unique_name)
 
@@ -529,30 +301,30 @@ def submit_payment(
 
             payment_proof_path = f"uploads/images/payment_proof/{unique_name}"
 
-        # Update transaction with payment proof
-        if payment_proof_path:
-            cursor.execute(
-                "UPDATE transactions SET payment_proof = %s, updated_at = %s WHERE id = %s",
-                (payment_proof_path, datetime.now(), transaction_id),
-            )
-        else:
-            cursor.execute(
-                "UPDATE transactions SET updated_at = %s WHERE id = %s",
-                (datetime.now(), transaction_id),
-            )
+        now = datetime.now()
+        cursor.execute(
+            """
+            UPDATE transactions
+            SET payment_proof = IFNULL(%s, payment_proof), payment_submitted_at = %s, updated_at = %s
+            WHERE id = %s AND payment_status = 'pending'
+            """,
+            (payment_proof_path, now, now, transaction_id),
+        )
 
         conn.commit()
 
         return {
             "success": True,
-            "message": "Pembayaran berhasil disubmit, menunggu persetujuan admin",
+            "message": "Pembayaran berhasil disubmit, menunggu verifikasi admin",
             "data": {
                 "transaction_id": transaction_id,
-                "payment_proof": payment_proof_path,
+                "payment_proof": payment_proof_path or transaction.get("payment_proof"),
+                "payment_submitted_at": now.isoformat(),
             },
         }
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()
@@ -698,10 +470,11 @@ def validate_voucher_for_member(
                 "SELECT COUNT(*) as cnt FROM discount_usages WHERE discount_type = 'voucher' AND discount_id = %s AND user_id = %s",
                 (voucher["id"], auth["user_id"]),
             )
-            if cursor.fetchone()["cnt"] > 0:
+            used = cursor.fetchone()["cnt"] + count_pending_reservations(cursor, "voucher", voucher["code"], user_id=auth["user_id"])
+            if used > 0:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "ALREADY_USED", "message": "Voucher ini sudah pernah digunakan"},
+                    detail={"error_code": "ALREADY_USED", "message": "Voucher ini sudah pernah digunakan (atau dipakai di transaksi yang masih pending)"},
                 )
 
         # Check min_purchase
@@ -771,7 +544,8 @@ def get_my_transactions(
             SELECT t.id, t.transaction_code, t.subtotal, t.discount_amount,
                    t.promo_ids, t.promo_discount, t.voucher_codes, t.voucher_discount,
                    t.tax_amount, t.grand_total,
-                   t.payment_method, t.payment_status, t.payment_proof,
+                   t.payment_method, t.payment_status, t.payment_proof, t.payment_submitted_at,
+                   t.failure_type, t.failure_reason, t.failed_at,
                    t.paid_at, t.created_at,
                    b.name as branch_name, b.code as branch_code
             FROM transactions t
@@ -787,6 +561,7 @@ def get_my_transactions(
         for t in transactions:
             for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "tax_amount", "grand_total"]:
                 t[key] = float(t[key]) if t.get(key) else 0
+            t["payment_submitted"] = bool(t.get("payment_submitted_at") or t.get("payment_proof"))
 
         return {
             "success": True,
@@ -843,7 +618,8 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
         cursor.execute(
             """
             SELECT item_type, item_id, item_name, item_description, quantity, unit_price,
-                   discount_type, discount_value, discount_amount, subtotal
+                   discount_type, discount_value, discount_amount, subtotal,
+                   JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.trainer_id')) AS trainer_id
             FROM transaction_items
             WHERE transaction_id = %s
             """,
@@ -855,8 +631,15 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
             item["unit_price"] = float(item["unit_price"]) if item.get("unit_price") else 0
             item["discount_amount"] = float(item["discount_amount"]) if item.get("discount_amount") else 0
             item["subtotal"] = float(item["subtotal"]) if item.get("subtotal") else 0
+            tid = item.get("trainer_id")
+            item["trainer_id"] = int(tid) if tid not in (None, "", "null") else None
 
         transaction["items"] = items
+        transaction["payment_submitted"] = bool(transaction.get("payment_submitted_at") or transaction.get("payment_proof"))
+        try:
+            transaction["discount_breakdown"] = json.loads(transaction["discount_breakdown"]) if transaction.get("discount_breakdown") else None
+        except (json.JSONDecodeError, TypeError):
+            transaction["discount_breakdown"] = None
 
         return {
             "success": True,

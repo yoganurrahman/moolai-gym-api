@@ -1,14 +1,27 @@
 """
 OTP Utility for Moolai Gym
-Handles OTP generation, storage, and verification for multiple use cases
+Handles OTP generation, storage, and verification for multiple use cases.
+
+Security:
+- Codes are generated with `secrets` (CSPRNG).
+- Only an HMAC-SHA256 digest of the code is stored (never the plain code).
+- Each OTP allows at most OTP_MAX_ATTEMPTS wrong guesses, then it is invalidated.
+- Resend cooldown (OTP_RESEND_COOLDOWN_SECONDS) and an hourly cap per contact/type.
 """
-import random
+import hashlib
+import hmac
 import json
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Literal
 
 from app.db import get_db_connection
-from app.config import OTP_EXPIRY_MINUTES, OTP_LENGTH
+from app.config import OTP_EXPIRY_MINUTES, OTP_LENGTH, SECRET_KEY
+
+# Brute-force / spam protection
+OTP_MAX_ATTEMPTS = 5
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_PER_HOUR = 5
 
 # OTP Types
 OTPType = Literal[
@@ -24,19 +37,64 @@ OTPType = Literal[
 ContactType = Literal["email", "phone"]
 
 
+class OTPRateLimitError(Exception):
+    """Raised when an OTP is requested too often for the same contact."""
+
+    def __init__(self, message: str, retry_after: int):
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after
+
+
 def generate_otp_code(length: int = None) -> str:
     """
-    Generate random OTP code
-
-    Args:
-        length: Length of OTP code (default from config)
-
-    Returns:
-        str: Random numeric OTP code
+    Generate a cryptographically secure numeric OTP code.
     """
     if length is None:
         length = OTP_LENGTH
-    return str(random.randint(10**(length-1), 10**length - 1))
+    return "".join(secrets.choice("0123456789") for _ in range(length))
+
+
+def hash_otp_code(contact_value: str, otp_type: str, otp_code: str) -> str:
+    """HMAC-SHA256 of the code, bound to the contact and OTP type."""
+    msg = f"{contact_value.strip().lower()}|{otp_type}|{otp_code.strip()}".encode("utf-8")
+    return hmac.new(SECRET_KEY.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _check_rate_limit(cursor, contact_value: str, otp_type: str) -> None:
+    """Enforce resend cooldown and hourly cap. Raises OTPRateLimitError."""
+    cursor.execute(
+        """
+        SELECT
+            TIMESTAMPDIFF(SECOND, MAX(created_at), NOW()) AS since_last,
+            SUM(created_at > NOW() - INTERVAL 1 HOUR) AS last_hour,
+            TIMESTAMPDIFF(
+                SECOND, NOW(),
+                MIN(CASE WHEN created_at > NOW() - INTERVAL 1 HOUR
+                         THEN created_at END) + INTERVAL 1 HOUR
+            ) AS hour_reset_in
+        FROM otp_verifications
+        WHERE contact_value = %s AND otp_type = %s
+          AND created_at > NOW() - INTERVAL 1 HOUR
+        """,
+        (contact_value, otp_type),
+    )
+    row = cursor.fetchone() or {}
+    since_last = row.get("since_last")
+    last_hour = int(row.get("last_hour") or 0)
+
+    if since_last is not None and since_last < OTP_RESEND_COOLDOWN_SECONDS:
+        wait = OTP_RESEND_COOLDOWN_SECONDS - int(since_last)
+        raise OTPRateLimitError(
+            f"Tunggu {wait} detik sebelum meminta kode OTP baru.", wait
+        )
+    if last_hour >= OTP_MAX_PER_HOUR:
+        wait = max(int(row.get("hour_reset_in") or 60), 1)
+        raise OTPRateLimitError(
+            "Terlalu banyak permintaan kode OTP. Coba lagi dalam "
+            f"{max(wait // 60, 1)} menit.",
+            wait,
+        )
 
 
 def create_otp(
@@ -48,15 +106,10 @@ def create_otp(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, bool]:
     """
-    Create and store OTP in database
+    Create and store OTP in database (only its hash is stored).
 
-    Args:
-        otp_type: Type of OTP (password_reset, email_verification, etc)
-        contact_type: Type of contact (email or phone)
-        contact_value: Email address or phone number
-        user_id: Optional user ID (nullable for pre-registration)
-        expiry_minutes: OTP validity in minutes (default from config)
-        metadata: Optional additional context as dict
+    Raises:
+        OTPRateLimitError: when the resend cooldown or hourly cap is hit.
 
     Returns:
         tuple: (otp_code, success)
@@ -68,10 +121,12 @@ def create_otp(
     cursor = conn.cursor()
 
     try:
+        _check_rate_limit(cursor, contact_value, otp_type)
+
         # Generate OTP code
         otp_code = generate_otp_code()
 
-        # Calculate expiry time
+        # Calculate expiry time (stored as naive UTC, compared as UTC)
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=expiry_minutes)
 
         # Convert metadata to JSON string
@@ -81,7 +136,7 @@ def create_otp(
         cursor.execute(
             """
             UPDATE otp_verifications
-            SET is_used = TRUE
+            SET is_expired = TRUE
             WHERE contact_value = %s
               AND otp_type = %s
               AND is_used = FALSE
@@ -90,30 +145,32 @@ def create_otp(
             (contact_value, otp_type),
         )
 
-        # Insert new OTP
+        # Insert new OTP (hash only)
         cursor.execute(
             """
             INSERT INTO otp_verifications
                 (user_id, otp_type, contact_type, contact_value,
-                 otp_code, expires_at, metadata)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                 otp_code, attempts, expires_at, metadata)
+            VALUES (%s, %s, %s, %s, %s, 0, %s, %s)
             """,
             (user_id, otp_type, contact_type, contact_value,
-             otp_code, expires_at, metadata_json),
+             hash_otp_code(contact_value, otp_type, otp_code),
+             expires_at.replace(tzinfo=None), metadata_json),
         )
 
         conn.commit()
-        cursor.close()
-        conn.close()
-
         return (otp_code, True)
 
+    except OTPRateLimitError:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
-        cursor.close()
-        conn.close()
         print(f"Error creating OTP: {e}")
         return ("", False)
+    finally:
+        cursor.close()
+        conn.close()
 
 
 def verify_otp(
@@ -121,104 +178,127 @@ def verify_otp(
     otp_code: str,
     otp_type: OTPType,
     mark_as_used: bool = True,
+    conn=None,
 ) -> tuple[bool, Optional[Dict[str, Any]]]:
     """
-    Verify OTP code
+    Verify OTP code against the latest active OTP for contact + type.
+
+    Each wrong guess increments `attempts`; after OTP_MAX_ATTEMPTS the OTP is
+    invalidated and a new one must be requested.
 
     Args:
-        contact_value: Email or phone number
-        otp_code: OTP code to verify
-        otp_type: Type of OTP to verify
-        mark_as_used: Whether to mark OTP as used after verification
+        mark_as_used: mark the OTP used when valid.
+        conn: optional caller connection. When given, the OTP row is locked
+            (FOR UPDATE) and NOT committed on success, so the caller can mark it
+            used in the same transaction as its own writes (commit/rollback is
+            the caller's job). Failed attempts are always committed.
 
     Returns:
-        tuple: (is_valid, otp_data)
+        tuple: (is_valid, otp_data)  - otp_data has "error" on failure.
     """
-    conn = get_db_connection()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
+    generic_error = {"error": "Kode OTP tidak valid atau sudah kedaluwarsa"}
 
     try:
-        # Find matching OTP
         cursor.execute(
             """
-            SELECT otp_id, user_id, otp_code, is_used, is_expired,
-                   expires_at, metadata, created_at
+            SELECT otp_id, user_id, otp_code, attempts, expires_at, metadata, created_at
             FROM otp_verifications
             WHERE contact_value = %s
-              AND otp_code = %s
               AND otp_type = %s
-            ORDER BY created_at DESC
+              AND is_used = FALSE
+              AND is_expired = FALSE
+            ORDER BY created_at DESC, otp_id DESC
             LIMIT 1
+            FOR UPDATE
             """,
-            (contact_value, otp_code, otp_type),
+            (contact_value, otp_type),
         )
-
         otp_record = cursor.fetchone()
 
         if not otp_record:
-            cursor.close()
-            conn.close()
-            return (False, None)
+            conn.commit()
+            return (False, generic_error)
 
-        # Check if already used
-        if otp_record["is_used"]:
-            cursor.close()
-            conn.close()
-            return (False, {"error": "OTP sudah digunakan"})
-
-        # Check if manually expired
-        if otp_record["is_expired"]:
-            cursor.close()
-            conn.close()
-            return (False, {"error": "OTP sudah expired"})
-
-        # Check if expired by time
-        now = datetime.now(timezone.utc)
+        # Expired by time?
         expires_at = otp_record["expires_at"]
-
-        # Convert to timezone-aware if needed
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > expires_at:
+            cursor.execute(
+                "UPDATE otp_verifications SET is_expired = TRUE WHERE otp_id = %s",
+                (otp_record["otp_id"],),
+            )
+            conn.commit()
+            return (False, {"error": "Kode OTP sudah kedaluwarsa. Silakan minta kode baru."})
 
-        if now > expires_at:
-            cursor.close()
-            conn.close()
-            return (False, {"error": "OTP sudah expired (timeout)"})
+        attempts = int(otp_record.get("attempts") or 0)
+        if attempts >= OTP_MAX_ATTEMPTS:
+            cursor.execute(
+                "UPDATE otp_verifications SET is_expired = TRUE WHERE otp_id = %s",
+                (otp_record["otp_id"],),
+            )
+            conn.commit()
+            return (False, {"error": "Terlalu banyak percobaan. Silakan minta kode OTP baru."})
+
+        expected = otp_record["otp_code"] or ""
+        provided = hash_otp_code(contact_value, otp_type, otp_code or "")
+        if not hmac.compare_digest(expected, provided):
+            attempts += 1
+            locked = attempts >= OTP_MAX_ATTEMPTS
+            cursor.execute(
+                """
+                UPDATE otp_verifications
+                SET attempts = %s, is_expired = %s
+                WHERE otp_id = %s
+                """,
+                (attempts, 1 if locked else 0, otp_record["otp_id"]),
+            )
+            conn.commit()
+            if locked:
+                return (False, {"error": "Terlalu banyak percobaan. Silakan minta kode OTP baru."})
+            return (
+                False,
+                {"error": f"Kode OTP salah. Sisa percobaan: {OTP_MAX_ATTEMPTS - attempts}"},
+            )
 
         # OTP is valid!
         if mark_as_used:
-            # Mark as used
             cursor.execute(
                 """
                 UPDATE otp_verifications
                 SET is_used = TRUE, used_at = NOW()
-                WHERE otp_id = %s
+                WHERE otp_id = %s AND is_used = FALSE
                 """,
                 (otp_record["otp_id"],),
             )
-            conn.commit()
+            if cursor.rowcount != 1:
+                if own_conn:
+                    conn.rollback()
+                return (False, generic_error)
+            if own_conn:
+                conn.commit()
 
-        # Parse metadata
         metadata = json.loads(otp_record["metadata"]) if otp_record["metadata"] else None
 
-        result_data = {
+        return (True, {
             "otp_id": otp_record["otp_id"],
             "user_id": otp_record["user_id"],
             "metadata": metadata,
             "created_at": otp_record["created_at"],
-        }
-
-        cursor.close()
-        conn.close()
-
-        return (True, result_data)
+        })
 
     except Exception as e:
         conn.rollback()
-        cursor.close()
-        conn.close()
         print(f"Error verifying OTP: {e}")
-        return (False, {"error": str(e)})
+        return (False, {"error": "Gagal memverifikasi kode OTP"})
+    finally:
+        cursor.close()
+        if own_conn:
+            conn.close()
 
 
 def invalidate_otp(
