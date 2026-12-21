@@ -276,6 +276,16 @@ def _ensure_can_mark(cursor, booking: dict, target: str):
 
 # ============== Class Types Endpoints ==============
 
+
+def _check_class_book(auth: dict, fallback: str) -> None:
+    """Booking kelas untuk member, batal booking, hadir/no-show: boleh dengan
+    `class.book` (mis. kasir — setara pt.manage untuk PT) atau permission
+    kelola kelas lama (`class.create` / `class.update`)."""
+    perms = auth.get("permission") or []
+    if (auth.get("role_name") or "").lower() == "superadmin" or "class.book" in perms:
+        return
+    check_permission(auth, fallback)
+
 @router.get("/types")
 def get_all_class_types(
     is_active: Optional[bool] = Query(None),
@@ -1474,7 +1484,7 @@ def _set_booking_status(booking_id: int, target: str, auth: dict, *, success_mes
 @router.post("/bookings/{booking_id}/attend")
 def mark_attendance(booking_id: int, auth: dict = Depends(verify_bearer_token)):
     """Mark booking as attended (from start - class_checkin_before_minutes onward)"""
-    check_permission(auth, "class.update")
+    _check_class_book(auth, "class.update")
     return _set_booking_status(
         booking_id, "attended", auth,
         success_message="Kehadiran berhasil dicatat", error_code="MARK_ATTENDANCE_FAILED",
@@ -1484,7 +1494,7 @@ def mark_attendance(booking_id: int, auth: dict = Depends(verify_bearer_token)):
 @router.post("/bookings/{booking_id}/no-show")
 def mark_no_show(booking_id: int, auth: dict = Depends(verify_bearer_token)):
     """Mark booking as no-show (from class start onward; credit stays consumed)"""
-    check_permission(auth, "class.update")
+    _check_class_book(auth, "class.update")
     return _set_booking_status(
         booking_id, "no_show", auth,
         success_message="Member ditandai tidak hadir", error_code="MARK_NO_SHOW_FAILED",
@@ -1500,7 +1510,7 @@ def revert_booking_status(
     """Admin correction: change attended/no_show back to booked, or swap attended <-> no_show.
     No credit movement is needed because booked/attended/no_show all hold the credit;
     to give the credit back, revert to booked and then cancel the booking."""
-    check_permission(auth, "class.update")
+    _check_class_book(auth, "class.update")
     labels = {"booked": "Booked", "attended": "Hadir", "no_show": "No Show"}
     return _set_booking_status(
         booking_id, request.status, auth,
@@ -1518,7 +1528,7 @@ def cancel_booking_admin(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Cancel a booking (staff) - allowed any time, always refunds the class credit"""
-    check_permission(auth, "class.update")
+    _check_class_book(auth, "class.update")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -2109,7 +2119,7 @@ def book_class_for_member(
     """Book a class on behalf of a member (CMS staff). Same rules as the member endpoint
     (weekday, not past/started, advance days, capacity, valid access); staff may pick the
     access source (access_type + access_id)."""
-    check_permission(auth, "class.create")
+    _check_class_book(auth, "class.create")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)

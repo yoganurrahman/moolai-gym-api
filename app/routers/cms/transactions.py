@@ -2237,6 +2237,15 @@ def _ensure_branch_access(cursor, auth: dict, branch_id) -> None:
         )
 
 
+def _check_payment_approve(auth: dict) -> None:
+    """Setujui/tolak pembayaran: `transaction.approve` (kasir) atau
+    `transaction.update` (admin). Refund tetap hanya transaction.update."""
+    perms = auth.get("permission") or []
+    if (auth.get("role_name") or "").lower() == "superadmin" or "transaction.approve" in perms:
+        return
+    check_permission(auth, "transaction.update")
+
+
 def _lock_pending_transaction(cursor, transaction_id: int):
     cursor.execute("SELECT * FROM transactions WHERE id = %s FOR UPDATE", (transaction_id,))
     transaction = cursor.fetchone()
@@ -2294,7 +2303,7 @@ def approve_payment(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Approve pending payment — activate items, deduct stock (cabang transaksi), mark as paid"""
-    check_permission(auth, "transaction.update")
+    _check_payment_approve(auth)
 
     if not request.pin:
         raise HTTPException(
@@ -2347,7 +2356,7 @@ def reject_payment(
     """Reject pending payment — mark as failed (failure_type='rejected').
     Tidak butuh PIN (tidak ada item yang diaktifkan / uang yang berpindah),
     tetapi wajib permission transaction.update."""
-    check_permission(auth, "transaction.update")
+    _check_payment_approve(auth)
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)

@@ -35,6 +35,11 @@ VALID_CATEGORIES = [
     "product", "class", "pt", "branch", "content", "login", "other"
 ]
 
+# Gambar tampilan (foto kelas, trainer, produk, cabang) boleh DILIHAT semua
+# user CMS — mis. kasir di Operasional/Transaksi — tanpa image.view.
+# Kelola gambar & kategori lain (banner, splash, konten) tetap image.view.
+DISPLAY_CATEGORIES = {"product", "class", "pt", "branch"}
+
 VALID_PLATFORMS = ["all", "mobile", "web", "cms"]
 
 
@@ -187,7 +192,13 @@ def get_images(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Get all images with filters"""
-    check_permission(auth, "image.view")
+    if category in DISPLAY_CATEGORIES:
+        from app.utils.access import get_app_area
+
+        if get_app_area(auth.get("role_name"), auth.get("permission") or []) != "cms":
+            check_permission(auth, "image.view")
+    else:
+        check_permission(auth, "image.view")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
