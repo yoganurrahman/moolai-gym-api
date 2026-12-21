@@ -81,3 +81,9 @@ logs/
 uploads/
 
 
+
+# Model ONNX pengenalan wajah (salin manual dari tapo-api/models)
+models/*.onnx
+
+# Data wajah member (crop pendaftaran, tidak dilayani publik)
+data/

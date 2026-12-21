@@ -12,6 +12,20 @@ from app.middleware import verify_bearer_token, check_permission, get_branch_id
 
 logger = logging.getLogger(__name__)
 
+# Pendapatan bersih per transaksi: lunas = grand_total; direfund = uang yang
+# tidak dikembalikan (refund sebagian). Status lain tidak dihitung.
+def _net_sql(t: str = "") -> str:
+    p = f"{t}." if t else ""
+    return (
+        f"(CASE WHEN {p}payment_status = 'refunded' THEN "
+        f"GREATEST(COALESCE({p}paid_amount, {p}grand_total) - "
+        f"COALESCE({p}refund_amount, {p}paid_amount, {p}grand_total), 0) "
+        f"ELSE {p}grand_total END)"
+    )
+
+
+REVENUE_STATUSES = "('paid', 'refunded')"
+
 router = APIRouter(prefix="/reports", tags=["CMS - Reports"])
 
 
@@ -66,11 +80,11 @@ def get_dashboard(
         cursor.execute(
             f"""
             SELECT
-                COALESCE(SUM(grand_total), 0) as total_revenue,
-                COUNT(*) as total_transactions,
-                COALESCE(AVG(grand_total), 0) as avg_transaction
+                COALESCE(SUM({_net_sql()}), 0) as total_revenue,
+                COALESCE(SUM(payment_status = 'paid'), 0) as total_transactions,
+                COALESCE(AVG(CASE WHEN payment_status = 'paid' THEN grand_total END), 0) as avg_transaction
             FROM transactions
-            WHERE payment_status = 'paid'
+            WHERE payment_status IN {REVENUE_STATUSES}
               AND DATE(COALESCE(paid_at, created_at)) BETWEEN %s AND %s
             {branch_filter}
             """,
@@ -230,12 +244,12 @@ def get_revenue_report(
                 f"""
                 SELECT
                     {group_sql} as period,
-                    COUNT(*) as transaction_count,
-                    SUM(t.grand_total) as revenue,
-                    SUM(t.tax_amount) as tax_collected,
-                    SUM(t.discount_amount) as discount_given
+                    SUM(t.payment_status = 'paid') as transaction_count,
+                    SUM({_net_sql('t')}) as revenue,
+                    SUM(CASE WHEN t.payment_status = 'paid' THEN t.tax_amount ELSE 0 END) as tax_collected,
+                    SUM(CASE WHEN t.payment_status = 'paid' THEN t.discount_amount ELSE 0 END) as discount_given
                 FROM transactions t
-                WHERE t.payment_status = 'paid'
+                WHERE t.payment_status IN {REVENUE_STATUSES}
                 AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
                 {branch_filter}
                 GROUP BY {group_sql}
@@ -250,13 +264,13 @@ def get_revenue_report(
                 SELECT
                     {group_sql} as period,
                     b.name as branch_name,
-                    COUNT(*) as transaction_count,
-                    SUM(t.grand_total) as revenue,
-                    SUM(t.tax_amount) as tax_collected,
-                    SUM(t.discount_amount) as discount_given
+                    SUM(t.payment_status = 'paid') as transaction_count,
+                    SUM({_net_sql('t')}) as revenue,
+                    SUM(CASE WHEN t.payment_status = 'paid' THEN t.tax_amount ELSE 0 END) as tax_collected,
+                    SUM(CASE WHEN t.payment_status = 'paid' THEN t.discount_amount ELSE 0 END) as discount_given
                 FROM transactions t
                 LEFT JOIN branches b ON t.branch_id = b.id
-                WHERE t.payment_status = 'paid'
+                WHERE t.payment_status IN {REVENUE_STATUSES}
                 AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
                 GROUP BY {group_sql}, t.branch_id
                 ORDER BY period ASC, branch_name ASC
@@ -275,11 +289,12 @@ def get_revenue_report(
             f"""
             SELECT
                 ti.item_type,
-                COUNT(*) as item_count,
-                SUM(ti.subtotal) as revenue
+                SUM(t.payment_status = 'paid') as item_count,
+                SUM(CASE WHEN t.payment_status = 'paid' THEN ti.subtotal
+                         ELSE ti.subtotal * {_net_sql('t')} / NULLIF(t.grand_total, 0) END) as revenue
             FROM transaction_items ti
             JOIN transactions t ON ti.transaction_id = t.id
-            WHERE t.payment_status = 'paid'
+            WHERE t.payment_status IN {REVENUE_STATUSES}
             AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
             {branch_filter}
             GROUP BY ti.item_type
@@ -297,10 +312,10 @@ def get_revenue_report(
             f"""
             SELECT
                 t.payment_method,
-                COUNT(*) as transaction_count,
-                SUM(t.grand_total) as revenue
+                SUM(t.payment_status = 'paid') as transaction_count,
+                SUM({_net_sql('t')}) as revenue
             FROM transactions t
-            WHERE t.payment_status = 'paid'
+            WHERE t.payment_status IN {REVENUE_STATUSES}
             AND DATE(COALESCE(t.paid_at, t.created_at)) BETWEEN %s AND %s
             {branch_filter}
             GROUP BY t.payment_method

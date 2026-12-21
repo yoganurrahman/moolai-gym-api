@@ -1,8 +1,8 @@
 """
 Member Classes Router - Class schedules and booking for members
 """
+import json
 import logging
-import uuid
 from datetime import datetime, date, timedelta, time as dtime
 from typing import Optional
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from pymysql.err import IntegrityError, OperationalError
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token, get_branch_id, require_branch_id
+from app.middleware import verify_bearer_token, get_branch_id
 
 logger = logging.getLogger(__name__)
 
@@ -23,17 +23,14 @@ router = APIRouter(prefix="/classes", tags=["Member - Classes"])
 class BookClassRequest(BaseModel):
     schedule_id: int
     class_date: date
+    # Optional: which access source to use (from `access_options`), validated server-side
+    access_type: Optional[str] = Field(None, pattern=r"^(membership|class_pass)$")
+    access_id: Optional[int] = None
 
 
-class PurchaseClassPassRequest(BaseModel):
-    class_package_id: int
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet)$")
-
-
-# ============== Helper Functions ==============
-
-def _generate_transaction_code():
-    return f"TRX-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
+class JoinWaitlistRequest(BaseModel):
+    schedule_id: int
+    class_date: date
 
 
 # ============== Shared class-booking helpers (also used by CMS router) ==============
@@ -423,6 +420,16 @@ def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class
         )
         booking_id = cursor.lastrowid
 
+    # A waiting entry of this member for this session is fulfilled by this booking
+    cursor.execute(
+        """
+        UPDATE class_waitlist
+        SET status = 'promoted', booking_id = %s, promoted_at = %s, updated_at = %s
+        WHERE user_id = %s AND schedule_id = %s AND class_date = %s AND status = 'waiting'
+        """,
+        (booking_id, now, now, user_id, schedule_id, class_date),
+    )
+
     return {
         "booking_id": booking_id,
         "class_name": schedule["class_name"],
@@ -441,6 +448,262 @@ def is_duplicate_key_error(e: Exception) -> bool:
 def is_retryable_lock_error(e: Exception) -> bool:
     """InnoDB deadlock (1213) / lock wait timeout (1205): safe to retry the whole transaction."""
     return isinstance(e, OperationalError) and bool(e.args) and e.args[0] in (1213, 1205)
+
+
+# ============== Waitlist helpers (also used by CMS router + nightly job) ==============
+#
+# Rules: a member can queue for a FULL session (no credit taken). When a seat frees up,
+# `promote_waitlist` books waiting members FIFO in the caller's transaction (schedule row
+# locked) using `perform_class_booking`, so access validity, locking and guarded credit
+# updates are exactly the same as a normal booking. Invalid access -> entry 'skipped'.
+
+_DAY_NAMES_ID = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+_MONTH_NAMES_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+
+def format_class_when(class_date: date, start_time) -> str:
+    """'Sab, 20 Des 2026 07:00'"""
+    t = to_time(start_time)
+    return (f"{_DAY_NAMES_ID[class_date.weekday()]}, {class_date.day} "
+            f"{_MONTH_NAMES_ID[class_date.month - 1]} {class_date.year} {t.strftime('%H:%M')}")
+
+
+def insert_notification(cursor, *, user_id: int, branch_id, ntype: str, title: str,
+                        message: str, data: dict):
+    """Same pattern as app/tasks/membership_jobs.py (in-app notification row)."""
+    cursor.execute(
+        """
+        INSERT INTO notifications (branch_id, user_id, type, title, message, data, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (branch_id, user_id, ntype, title[:100], message, json.dumps(data, default=str), datetime.now()),
+    )
+
+
+def expire_started_waitlist(cursor, user_id: Optional[int] = None) -> int:
+    """Lazy expiry: waiting entries of sessions that already started -> 'expired'."""
+    user_sql = " AND w.user_id = %s" if user_id else ""
+    params = [datetime.now()] + ([user_id] if user_id else [])
+    cursor.execute(
+        f"""
+        UPDATE class_waitlist w
+        JOIN class_schedules cs ON cs.id = w.schedule_id
+        SET w.status = 'expired', w.status_note = 'Kelas sudah dimulai', w.updated_at = NOW()
+        WHERE w.status = 'waiting' AND TIMESTAMP(w.class_date, cs.start_time) <= %s{user_sql}
+        """,
+        params,
+    )
+    return cursor.rowcount
+
+
+def expire_waitlist(cursor, schedule_id: int, class_date: Optional[date], note: str,
+                    notify: bool = False, class_name: Optional[str] = None,
+                    start_time=None, branch_id=None) -> int:
+    """Expire waiting entries of one session (class_date) or of every upcoming session of
+    a schedule (class_date None). Used when a session/schedule is cancelled or changed."""
+    if class_date is not None:
+        where, params = "schedule_id = %s AND class_date = %s", [schedule_id, class_date]
+    else:
+        where, params = "schedule_id = %s AND class_date >= CURDATE()", [schedule_id]
+    cursor.execute(
+        f"SELECT id, user_id, class_date FROM class_waitlist WHERE {where} AND status = 'waiting' FOR UPDATE",
+        params,
+    )
+    rows = cursor.fetchall()
+    if not rows:
+        return 0
+    ids = [r["id"] for r in rows]
+    placeholders = ",".join(["%s"] * len(ids))
+    cursor.execute(
+        f"""
+        UPDATE class_waitlist SET status = 'expired', status_note = %s, updated_at = %s
+        WHERE id IN ({placeholders}) AND status = 'waiting'
+        """,
+        [(note or "")[:255], datetime.now()] + ids,
+    )
+    if notify and class_name:
+        for r in rows:
+            when = format_class_when(r["class_date"], start_time) if start_time is not None else str(r["class_date"])
+            insert_notification(
+                cursor, user_id=r["user_id"], branch_id=branch_id, ntype="warning",
+                title="Waitlist kelas berakhir",
+                message=f"Waitlist kelas {class_name} ({when}) berakhir: {note}.",
+                data={"action": "view_class_bookings", "kind": "class_waitlist_expired",
+                      "schedule_id": schedule_id, "class_date": str(r["class_date"])},
+            )
+    return len(rows)
+
+
+def promote_waitlist(conn, cursor, schedule_id: int, class_date: date) -> dict:
+    """Fill free seats of one session from its waitlist (FIFO), inside the caller's
+    transaction. Caller must already hold the schedule row lock (lock_schedule) and
+    commit afterwards. Returns {"promoted": [...], "skipped": [...], "expired": n}."""
+    result = {"promoted": [], "skipped": [], "expired": 0}
+    schedule = lock_schedule(cursor, schedule_id)  # re-entrant within the transaction
+    if not schedule:
+        return result
+
+    start_dt = class_start_datetime(class_date, schedule["start_time"])
+    if not schedule["is_active"] or not schedule["class_type_active"]:
+        result["expired"] = expire_waitlist(cursor, schedule_id, class_date, "Jadwal kelas tidak aktif")
+        return result
+    if datetime.now() >= start_dt:
+        result["expired"] = expire_waitlist(cursor, schedule_id, class_date, "Kelas sudah dimulai")
+        return result
+    if get_cancelled_sessions(cursor, [schedule_id], class_date, class_date):
+        result["expired"] = expire_waitlist(cursor, schedule_id, class_date, "Sesi kelas dibatalkan")
+        return result
+
+    when = format_class_when(class_date, schedule["start_time"])
+    guard = 0
+    while count_occupied_seats(cursor, schedule_id, class_date) < schedule["capacity"]:
+        guard += 1
+        if guard > 500:  # safety net, capacity-bounded in practice
+            break
+        cursor.execute(
+            """
+            SELECT id, user_id FROM class_waitlist
+            WHERE schedule_id = %s AND class_date = %s AND status = 'waiting'
+            ORDER BY id ASC LIMIT 1
+            FOR UPDATE
+            """,
+            (schedule_id, class_date),
+        )
+        entry = cursor.fetchone()
+        if not entry:
+            break
+
+        cursor.execute("SAVEPOINT wl_promote")
+        try:
+            booked = perform_class_booking(
+                conn, cursor, user_id=entry["user_id"], schedule_id=schedule_id,
+                class_date=class_date, branch_id=None, for_staff=False,
+            )
+        except HTTPException as e:
+            cursor.execute("ROLLBACK TO SAVEPOINT wl_promote")
+            detail = e.detail if isinstance(e.detail, dict) else {}
+            code = detail.get("error_code", "")
+            if code == "CLASS_FULL":
+                break
+            if code == "TOO_FAR_ADVANCE":
+                break  # still outside the booking window: keep the queue as is
+            if code in ("CLASS_STARTED", "PAST_DATE", "SESSION_CANCELLED", "SCHEDULE_NOT_FOUND",
+                        "INVALID_DATE"):
+                result["expired"] += expire_waitlist(cursor, schedule_id, class_date, detail.get("message") or code)
+                break
+            note = {
+                "NO_CLASS_ACCESS": "Tidak punya akses kelas yang berlaku saat kursi tersedia",
+                "CLASS_TIME_CONFLICT": "Bentrok dengan kelas lain",
+                "PT_TIME_CONFLICT": "Bentrok dengan sesi PT",
+                "ALREADY_BOOKED": "Sudah terdaftar di kelas ini",
+            }.get(code, detail.get("message") or code or "Gagal dipromosikan")
+            cursor.execute(
+                """
+                UPDATE class_waitlist SET status = 'skipped', status_note = %s, updated_at = %s
+                WHERE id = %s AND status = 'waiting'
+                """,
+                (note[:255], datetime.now(), entry["id"]),
+            )
+            result["skipped"].append({"waitlist_id": entry["id"], "user_id": entry["user_id"], "reason": code})
+            if code != "ALREADY_BOOKED":
+                insert_notification(
+                    cursor, user_id=entry["user_id"], branch_id=schedule["branch_id"], ntype="warning",
+                    title="Kursi kelas terlewat",
+                    message=(f"Ada kursi kosong di kelas {schedule['class_name']} ({when}), "
+                             f"tapi kamu dilewati: {note}."),
+                    data={"action": "view_class_bookings", "kind": "class_waitlist_skipped",
+                          "schedule_id": schedule_id, "class_date": str(class_date)},
+                )
+            continue
+        except IntegrityError as e:
+            if not is_duplicate_key_error(e):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT wl_promote")
+            cursor.execute(
+                "UPDATE class_waitlist SET status = 'skipped', status_note = %s, updated_at = %s "
+                "WHERE id = %s AND status = 'waiting'",
+                ("Sudah terdaftar di kelas ini", datetime.now(), entry["id"]),
+            )
+            result["skipped"].append({"waitlist_id": entry["id"], "user_id": entry["user_id"],
+                                      "reason": "ALREADY_BOOKED"})
+            continue
+        cursor.execute("RELEASE SAVEPOINT wl_promote")
+        # perform_class_booking already set this entry to 'promoted' with the booking id
+        result["promoted"].append({"waitlist_id": entry["id"], "user_id": entry["user_id"],
+                                   "booking_id": booked["booking_id"]})
+        access_txt = ("membership " + booked["access_name"]) if booked["access_type"] == "membership" \
+            else f"1 kredit {booked['access_name']}"
+        insert_notification(
+            cursor, user_id=entry["user_id"], branch_id=schedule["branch_id"], ntype="success",
+            title="Kamu dapat kursi!",
+            message=f"Kamu dapat kursi di kelas {schedule['class_name']}, {when}. Memakai {access_txt}.",
+            data={"action": "view_class_bookings", "kind": "class_waitlist_promoted",
+                  "booking_id": booked["booking_id"], "schedule_id": schedule_id,
+                  "class_date": str(class_date)},
+        )
+    return result
+
+
+def promote_waitlist_for_schedule(conn, cursor, schedule_id: int) -> dict:
+    """Run promotion for every upcoming session of a schedule that has waiting entries
+    (e.g. after a capacity increase). Caller holds the schedule lock and commits."""
+    cursor.execute(
+        """
+        SELECT DISTINCT class_date FROM class_waitlist
+        WHERE schedule_id = %s AND status = 'waiting' AND class_date >= CURDATE()
+        ORDER BY class_date
+        """,
+        (schedule_id,),
+    )
+    total = {"promoted": [], "skipped": [], "expired": 0}
+    for r in cursor.fetchall():
+        res = promote_waitlist(conn, cursor, schedule_id, r["class_date"])
+        total["promoted"] += res["promoted"]
+        total["skipped"] += res["skipped"]
+        total["expired"] += res["expired"]
+    return total
+
+
+def waitlist_snapshot(cursor, schedule_ids, date_from: date, date_to: date, user_id: int):
+    """({(sid, 'YYYY-MM-DD'): waiting_count}, {(sid, date): {"id", "position"}}) for
+    sessions that have not started yet (started ones are expired lazily / nightly)."""
+    counts, mine = {}, {}
+    if not schedule_ids:
+        return counts, mine
+    placeholders = ",".join(["%s"] * len(schedule_ids))
+    cursor.execute(
+        f"""
+        SELECT w.id, w.schedule_id, w.class_date, w.user_id
+        FROM class_waitlist w
+        JOIN class_schedules cs ON cs.id = w.schedule_id
+        WHERE w.schedule_id IN ({placeholders}) AND w.class_date BETWEEN %s AND %s
+          AND w.status = 'waiting' AND TIMESTAMP(w.class_date, cs.start_time) > NOW()
+        ORDER BY w.id ASC
+        """,
+        list(schedule_ids) + [date_from, date_to],
+    )
+    for r in cursor.fetchall():
+        key = (r["schedule_id"], str(r["class_date"]))
+        counts[key] = counts.get(key, 0) + 1
+        if r["user_id"] == user_id:
+            mine[key] = {"id": r["id"], "position": counts[key]}
+    return counts, mine
+
+
+def public_access_options(options) -> list:
+    """Access options shaped for the member app."""
+    return [
+        {
+            "access_type": o["access_type"],
+            "access_id": o["id"],
+            "name": o["name"],
+            "unlimited": bool(o["unlimited"]),
+            "remaining": o["remaining"],
+            "valid_until": o["valid_until"],
+            "class_type_id": o.get("class_type_id"),
+        }
+        for o in options
+    ]
 
 
 # ============== Endpoints ==============
@@ -554,120 +817,13 @@ def get_class_type_detail(
         )
         images = cursor.fetchall()
 
-        # 3. Get upcoming schedules within the booking window (class_booking_advance_days)
+        # 3. Upcoming sessions within the booking window (class_booking_advance_days),
+        #    same shape as /schedules (seats, my booking, waitlist, access options)
         advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
         date_from = date.today()
         date_to = date_from + timedelta(days=advance_days)
-
-        where_clauses = ["cs.is_active = 1", "cs.class_type_id = %s"]
-        params = [class_type_id]
-
-        if branch_id:
-            where_clauses.append("cs.branch_id = %s")
-            params.append(branch_id)
-
-        where_sql = " WHERE " + " AND ".join(where_clauses)
-
-        cursor.execute(
-            f"""
-            SELECT cs.id, cs.day_of_week, cs.start_time, cs.end_time,
-                   cs.capacity, cs.room,
-                   u.name as trainer_name,
-                   br.name as branch_name, br.code as branch_code
-            FROM class_schedules cs
-            LEFT JOIN trainers t ON cs.trainer_id = t.id
-            LEFT JOIN users u ON t.user_id = u.id
-            LEFT JOIN branches br ON cs.branch_id = br.id
-            {where_sql}
-            ORDER BY cs.day_of_week ASC, cs.start_time ASC
-            """,
-            params,
-        )
-        schedules = cursor.fetchall()
-
-        # Collect all schedule IDs for batch queries
-        schedule_ids = [s["id"] for s in schedules]
-
-        # Batch: booking counts per (schedule_id, class_date)
-        booking_counts = {}
-        user_bookings = {}
-        if schedule_ids:
-            placeholders = ",".join(["%s"] * len(schedule_ids))
-
-            cursor.execute(
-                f"""
-                SELECT schedule_id, class_date, COUNT(*) as booked
-                FROM class_bookings
-                WHERE schedule_id IN ({placeholders})
-                  AND class_date BETWEEN %s AND %s
-                  AND status IN ('booked', 'attended', 'no_show')
-                GROUP BY schedule_id, class_date
-                """,
-                schedule_ids + [date_from, date_to],
-            )
-            for row in cursor.fetchall():
-                key = (row["schedule_id"], str(row["class_date"]))
-                booking_counts[key] = row["booked"]
-
-            # Batch: user's bookings
-            cursor.execute(
-                f"""
-                SELECT id, schedule_id, class_date
-                FROM class_bookings
-                WHERE user_id = %s
-                  AND schedule_id IN ({placeholders})
-                  AND class_date BETWEEN %s AND %s
-                  AND status != 'cancelled'
-                """,
-                [auth["user_id"]] + schedule_ids + [date_from, date_to],
-            )
-            for row in cursor.fetchall():
-                key = (row["schedule_id"], str(row["class_date"]))
-                user_bookings[key] = row["id"]
-
-        cancelled_sessions = get_cancelled_sessions(cursor, schedule_ids, date_from, date_to)
-
-        # Build schedule list with dates
-        upcoming = []
-        current_date = date_from
-        while current_date <= date_to:
-            day_of_week_sunday = (current_date.weekday() + 1) % 7
-
-            for schedule in schedules:
-                if schedule["day_of_week"] == day_of_week_sunday:
-                    key = (schedule["id"], str(current_date))
-                    booked = booking_counts.get(key, 0)
-                    user_booking_id = user_bookings.get(key)
-                    capacity = schedule["capacity"]
-
-                    # Class already started (booking closed)
-                    is_past = datetime.now() >= class_start_datetime(current_date, schedule["start_time"])
-                    is_full = booked >= capacity
-                    is_cancelled = key in cancelled_sessions
-
-                    upcoming.append({
-                        "id": schedule["id"],
-                        "class_date": str(current_date),
-                        "start_time": str(schedule["start_time"]),
-                        "end_time": str(schedule["end_time"]),
-                        "trainer_name": schedule["trainer_name"],
-                        "branch_name": schedule["branch_name"],
-                        "branch_code": schedule["branch_code"],
-                        "room": schedule["room"],
-                        "capacity": capacity,
-                        "booked_count": booked,
-                        "available_slots": max(0, capacity - booked),
-                        "is_full": is_full,
-                        "is_booked": user_booking_id is not None,
-                        "booking_id": user_booking_id,
-                        "is_past": is_past,
-                        "is_cancelled": is_cancelled,
-                        "is_bookable": (
-                            not is_past and not is_full and not is_cancelled and user_booking_id is None
-                        ),
-                    })
-
-            current_date += timedelta(days=1)
+        schedules = _fetch_active_schedules(cursor, branch_id, class_type_id)
+        upcoming = _build_sessions(cursor, schedules, date_from, date_to, auth["user_id"])
 
         # 4. Check user access (same rules as booking: validity dates, include_classes,
         #    quota/remaining, class pass type restriction)
@@ -706,142 +862,261 @@ def get_class_type_detail(
         conn.close()
 
 
+def _fetch_active_schedules(cursor, branch_id: Optional[int], class_type_id: Optional[int] = None):
+    """Active schedules (active class type) with class/trainer/branch info."""
+    where_clauses = ["cs.is_active = 1", "ct.is_active = 1"]
+    params = []
+    if class_type_id:
+        where_clauses.append("cs.class_type_id = %s")
+        params.append(class_type_id)
+    if branch_id:
+        where_clauses.append("cs.branch_id = %s")
+        params.append(branch_id)
+    cursor.execute(
+        f"""
+        SELECT cs.*,
+               ct.name as class_name, ct.description as class_description, ct.color,
+               COALESCE(
+                   (SELECT file_path FROM images
+                    WHERE category = 'class' AND reference_id = ct.id AND is_active = 1
+                    ORDER BY sort_order ASC, id ASC LIMIT 1),
+                   ct.image
+               ) as class_image,
+               u.name as trainer_name, COALESCE((SELECT file_path FROM images WHERE category = 'pt' AND reference_id = t.id AND is_active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1), u.avatar) as trainer_photo,
+               br.name as branch_name, br.code as branch_code
+        FROM class_schedules cs
+        JOIN class_types ct ON cs.class_type_id = ct.id
+        LEFT JOIN trainers t ON cs.trainer_id = t.id
+        LEFT JOIN users u ON t.user_id = u.id
+        LEFT JOIN branches br ON cs.branch_id = br.id
+        WHERE {" AND ".join(where_clauses)}
+        ORDER BY cs.day_of_week ASC, cs.start_time ASC
+        """,
+        params,
+    )
+    return cursor.fetchall()
+
+
+def _build_sessions(cursor, schedules, date_from: date, date_to: date, user_id: int,
+                    with_access: bool = True) -> list:
+    """Expand weekly schedules into dated sessions with seats, my booking, waitlist and
+    (optionally) the member's valid access options for each session. Batched queries."""
+    advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
+    cancel_hours = get_int_setting(cursor, "class_cancel_hours", 1)
+    last_bookable_date = date.today() + timedelta(days=advance_days)
+    schedule_ids = [s["id"] for s in schedules]
+
+    booking_counts, user_bookings = {}, {}
+    if schedule_ids:
+        placeholders = ",".join(["%s"] * len(schedule_ids))
+        cursor.execute(
+            f"""
+            SELECT schedule_id, class_date, COUNT(*) AS booked FROM class_bookings
+            WHERE schedule_id IN ({placeholders}) AND class_date BETWEEN %s AND %s
+              AND status IN {OCCUPYING_STATUSES_SQL}
+            GROUP BY schedule_id, class_date
+            """,
+            schedule_ids + [date_from, date_to],
+        )
+        for r in cursor.fetchall():
+            booking_counts[(r["schedule_id"], str(r["class_date"]))] = int(r["booked"])
+        cursor.execute(
+            f"""
+            SELECT id, schedule_id, class_date, status FROM class_bookings
+            WHERE user_id = %s AND schedule_id IN ({placeholders})
+              AND class_date BETWEEN %s AND %s AND status != 'cancelled'
+            """,
+            [user_id] + schedule_ids + [date_from, date_to],
+        )
+        for r in cursor.fetchall():
+            user_bookings[(r["schedule_id"], str(r["class_date"]))] = r
+    cancelled_sessions = get_cancelled_sessions(cursor, schedule_ids, date_from, date_to)
+    wl_counts, wl_mine = waitlist_snapshot(cursor, schedule_ids, date_from, date_to, user_id)
+
+    access_cache = {}
+    now = datetime.now()
+    result = []
+    current_date = date_from
+    while current_date <= date_to:
+        dow = dow_sunday0(current_date)
+        for schedule in schedules:
+            if schedule["day_of_week"] != dow:
+                continue
+            key = (schedule["id"], str(current_date))
+            booked = booking_counts.get(key, 0)
+            my_booking = user_bookings.get(key)
+            capacity = schedule["capacity"]
+            start_dt = class_start_datetime(current_date, schedule["start_time"])
+            end_dt = class_start_datetime(current_date, schedule["end_time"])
+            is_past = now >= start_dt
+            is_full = booked >= capacity
+            is_cancelled = key in cancelled_sessions
+            in_window = current_date <= last_bookable_date
+            wl_count = wl_counts.get(key, 0)
+            my_wl = wl_mine.get(key)
+            is_bookable = (not is_past and not is_full and not is_cancelled
+                           and my_booking is None and in_window)
+
+            access_options = []
+            if with_access and not is_past and not is_cancelled and my_booking is None:
+                ck = (schedule["class_type_id"], current_date)
+                if ck not in access_cache:
+                    access_cache[ck] = public_access_options(
+                        list_class_access_options(cursor, user_id, schedule["class_type_id"], current_date)
+                    )
+                access_options = access_cache[ck]
+
+            result.append({
+                "id": schedule["id"],
+                "class_type_id": schedule["class_type_id"],
+                "class_name": schedule["class_name"],
+                "class_description": schedule["class_description"],
+                "class_image": schedule["class_image"],
+                "color": schedule["color"],
+                "trainer_name": schedule["trainer_name"],
+                "trainer_photo": schedule.get("trainer_photo"),
+                "branch_id": schedule["branch_id"],
+                "branch_name": schedule["branch_name"],
+                "branch_code": schedule["branch_code"],
+                "start_time": str(schedule["start_time"]),
+                "end_time": str(schedule["end_time"]),
+                "room": schedule["room"],
+                "capacity": capacity,
+                "class_date": str(current_date),
+                "booked_count": booked,
+                "available_slots": max(0, capacity - booked),
+                "is_full": is_full,
+                "is_booked": my_booking is not None,
+                "booking_id": my_booking["id"] if my_booking else None,
+                "booking_status": my_booking["status"] if my_booking else None,
+                "is_past": is_past,
+                "is_ongoing": start_dt <= now < end_dt,
+                "is_cancelled": is_cancelled,
+                "cancel_reason": cancelled_sessions.get(key),
+                "is_bookable": is_bookable,
+                "in_booking_window": in_window,
+                "cancel_deadline": (start_dt - timedelta(hours=cancel_hours)).isoformat(),
+                "can_cancel": bool(my_booking and my_booking["status"] == "booked"
+                                   and now <= start_dt - timedelta(hours=cancel_hours)),
+                "waitlist_count": wl_count,
+                "my_waitlist_id": my_wl["id"] if my_wl else None,
+                "my_waitlist_position": my_wl["position"] if my_wl else None,
+                "can_join_waitlist": (
+                    is_full and not is_past and not is_cancelled and in_window
+                    and my_booking is None and my_wl is None and wl_count < capacity
+                ),
+                "access_options": access_options,
+                "has_access": len(access_options) > 0,
+            })
+        current_date += timedelta(days=1)
+    return result
+
+
 @router.get("/schedules")
 def get_class_schedules(
     class_type_id: Optional[int] = Query(None),
     date_from: date = Query(default_factory=date.today),
     date_to: Optional[date] = Query(None),
+    include_access: bool = Query(True, description="Sertakan access_options per sesi"),
     branch_id: Optional[int] = Depends(get_branch_id),
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Get class schedules with availability info"""
+    """Class sessions with availability, my booking, waitlist (waitlist_count,
+    my_waitlist_position) and the member's valid access options per session."""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Default to 7 days range
         if not date_to:
             date_to = date_from + timedelta(days=7)
+        if (date_to - date_from).days > 31:
+            raise _bad_request("RANGE_TOO_LARGE", "Rentang tanggal maksimal 31 hari")
 
-        where_clauses = ["cs.is_active = 1", "ct.is_active = 1"]
-        params = []
-        advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
-        last_bookable_date = date.today() + timedelta(days=advance_days)
-
-        if class_type_id:
-            where_clauses.append("cs.class_type_id = %s")
-            params.append(class_type_id)
-
-        if branch_id:
-            where_clauses.append("cs.branch_id = %s")
-            params.append(branch_id)
-
-        where_sql = " WHERE " + " AND ".join(where_clauses)
-
-        cursor.execute(
-            f"""
-            SELECT cs.*,
-                   ct.name as class_name, ct.description as class_description, ct.color,
-                   COALESCE(
-                       (SELECT file_path FROM images
-                        WHERE category = 'class' AND reference_id = ct.id AND is_active = 1
-                        ORDER BY sort_order ASC, id ASC LIMIT 1),
-                       ct.image
-                   ) as class_image,
-                   u.name as trainer_name,
-                   br.name as branch_name, br.code as branch_code
-            FROM class_schedules cs
-            JOIN class_types ct ON cs.class_type_id = ct.id
-            LEFT JOIN trainers t ON cs.trainer_id = t.id
-            LEFT JOIN users u ON t.user_id = u.id
-            LEFT JOIN branches br ON cs.branch_id = br.id
-            {where_sql}
-            ORDER BY cs.day_of_week ASC, cs.start_time ASC
-            """,
-            params,
-        )
-        schedules = cursor.fetchall()
-        cancelled_sessions = get_cancelled_sessions(
-            cursor, [s["id"] for s in schedules], date_from, date_to
-        )
-
-        # Build schedule list with dates
-        result = []
-        current_date = date_from
-        while current_date <= date_to:
-            day_of_week = current_date.weekday()
-            # Convert to Sunday=0 format
-            day_of_week_sunday = (day_of_week + 1) % 7
-
-            for schedule in schedules:
-                if schedule["day_of_week"] == day_of_week_sunday:
-                    # Get booking count for this date
-                    cursor.execute(
-                        """
-                        SELECT COUNT(*) as booked
-                        FROM class_bookings
-                        WHERE schedule_id = %s AND class_date = %s AND status IN ('booked', 'attended', 'no_show')
-                        """,
-                        (schedule["id"], current_date),
-                    )
-                    booked = cursor.fetchone()["booked"]
-
-                    # Check if user already booked
-                    cursor.execute(
-                        """
-                        SELECT id FROM class_bookings
-                        WHERE user_id = %s AND schedule_id = %s AND class_date = %s AND status != 'cancelled'
-                        """,
-                        (auth["user_id"], schedule["id"], current_date),
-                    )
-                    user_booking = cursor.fetchone()
-
-                    # Class already started (booking closed)
-                    is_past = datetime.now() >= class_start_datetime(current_date, schedule["start_time"])
-                    is_full = booked >= schedule["capacity"]
-                    is_cancelled = (schedule["id"], str(current_date)) in cancelled_sessions
-
-                    schedule_copy = {
-                        "id": schedule["id"],
-                        "class_type_id": schedule["class_type_id"],
-                        "class_name": schedule["class_name"],
-                        "class_description": schedule["class_description"],
-                        "class_image": schedule["class_image"],
-                        "color": schedule["color"],
-                        "trainer_name": schedule["trainer_name"],
-                        "branch_name": schedule["branch_name"],
-                        "branch_code": schedule["branch_code"],
-                        "start_time": str(schedule["start_time"]),
-                        "end_time": str(schedule["end_time"]),
-                        "room": schedule["room"],
-                        "capacity": schedule["capacity"],
-                        "class_date": str(current_date),
-                        "booked_count": booked,
-                        "available_slots": max(0, schedule["capacity"] - booked),
-                        "is_full": is_full,
-                        "is_booked": user_booking is not None,
-                        "booking_id": user_booking["id"] if user_booking else None,
-                        "is_past": is_past,
-                        "is_cancelled": is_cancelled,
-                        "is_bookable": (
-                            not is_past and not is_full and not is_cancelled and user_booking is None
-                            and current_date <= last_bookable_date
-                        ),
-                    }
-                    result.append(schedule_copy)
-
-            current_date += timedelta(days=1)
-
+        schedules = _fetch_active_schedules(cursor, branch_id, class_type_id)
+        result = _build_sessions(cursor, schedules, date_from, date_to, auth["user_id"],
+                                 with_access=include_access)
         return {
             "success": True,
             "data": result,
+            "meta": {
+                "booking_advance_days": get_int_setting(cursor, "class_booking_advance_days", 7),
+                "class_cancel_hours": get_int_setting(cursor, "class_cancel_hours", 1),
+            },
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error getting schedules: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error_code": "GET_SCHEDULES_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.get("/calendar-summary")
+def get_calendar_summary(
+    date_from: date = Query(default_factory=date.today),
+    date_to: Optional[date] = Query(None),
+    branch_id: Optional[int] = Depends(get_branch_id),
+    auth: dict = Depends(verify_bearer_token),
+):
+    """Light per-date summary for the date strip: class_count (sessions not cancelled),
+    cancelled_count, my_booking_count, my_waitlist_count, bookable_count (seats left and
+    not started). Default range: today .. today + class_booking_advance_days."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        advance_days = get_int_setting(cursor, "class_booking_advance_days", 7)
+        if not date_to:
+            date_to = date.today() + timedelta(days=advance_days)
+        if (date_to - date_from).days > 62:
+            raise _bad_request("RANGE_TOO_LARGE", "Rentang tanggal maksimal 62 hari")
+
+        schedules = _fetch_active_schedules(cursor, branch_id)
+        sessions = _build_sessions(cursor, schedules, date_from, date_to, auth["user_id"],
+                                   with_access=False)
+        days = {}
+        d = date_from
+        while d <= date_to:
+            days[str(d)] = {
+                "date": str(d), "class_count": 0, "cancelled_count": 0, "my_booking_count": 0,
+                "my_waitlist_count": 0, "bookable_count": 0, "has_cancelled": False,
+                "in_booking_window": d <= date.today() + timedelta(days=advance_days),
+            }
+            d += timedelta(days=1)
+        for s in sessions:
+            row = days[s["class_date"]]
+            if s["is_cancelled"]:
+                row["cancelled_count"] += 1
+                row["has_cancelled"] = True
+            else:
+                row["class_count"] += 1
+            if s["is_booked"]:
+                row["my_booking_count"] += 1
+            if s["my_waitlist_id"]:
+                row["my_waitlist_count"] += 1
+            if s["is_bookable"]:
+                row["bookable_count"] += 1
+
+        return {
+            "success": True,
+            "data": {
+                "dates": list(days.values()),
+                "booking_advance_days": advance_days,
+                "class_cancel_hours": get_int_setting(cursor, "class_cancel_hours", 1),
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error getting calendar summary: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "GET_CALENDAR_SUMMARY_FAILED", "message": str(e)},
         )
     finally:
         cursor.close()
@@ -894,11 +1169,19 @@ def book_class(
     auth: dict = Depends(verify_bearer_token),
     branch_id: Optional[int] = Depends(get_branch_id),
 ):
-    """Book a class (seat + credit consumed atomically; must match the selected branch)"""
+    """Book a class (seat + credit consumed atomically; must match the selected branch).
+    Optional access_type + access_id picks one of the session's `access_options`
+    (validated server-side with the same rules; otherwise the default order is used)."""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
+        if (request.access_type is None) != (request.access_id is None):
+            raise _bad_request("INVALID_ACCESS", "access_type dan access_id harus diisi bersamaan")
+        preferred = (
+            {"access_type": request.access_type, "id": request.access_id}
+            if request.access_type else None
+        )
         for attempt in range(3):
             try:
                 result = perform_class_booking(
@@ -907,6 +1190,7 @@ def book_class(
                     schedule_id=request.schedule_id,
                     class_date=request.class_date,
                     branch_id=branch_id,
+                    preferred_access=preferred,
                 )
                 conn.commit()
                 break
@@ -944,53 +1228,80 @@ def book_class(
 
 @router.delete("/book/{booking_id}")
 def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
-    """Cancel a class booking (member, respects class_cancel_hours window)"""
+    """Cancel a class booking (member, respects class_cancel_hours window). The freed seat
+    is offered to the session waitlist (FIFO) in the same transaction."""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
         user_id = auth["user_id"]
+        promoted = {"promoted": [], "skipped": [], "expired": 0}
 
-        cursor.execute(
-            """
-            SELECT cb.*, cs.start_time
-            FROM class_bookings cb
-            JOIN class_schedules cs ON cb.schedule_id = cs.id
-            WHERE cb.id = %s AND cb.user_id = %s AND cb.status = 'booked'
-            FOR UPDATE OF cb
-            """,
-            (booking_id, user_id),
-        )
-        booking = cursor.fetchone()
+        for attempt in range(3):
+            try:
+                cursor.execute(
+                    "SELECT schedule_id FROM class_bookings WHERE id = %s AND user_id = %s",
+                    (booking_id, user_id),
+                )
+                ref = cursor.fetchone()
+                if not ref:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
+                    )
+                # End the read snapshot, then lock the schedule first (same lock order as
+                # booking) so seat counts / promotion see fresh data.
+                conn.commit()
+                lock_schedule(cursor, ref["schedule_id"])
 
-        if not booking:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
-            )
+                cursor.execute(
+                    """
+                    SELECT cb.*, cs.start_time
+                    FROM class_bookings cb
+                    JOIN class_schedules cs ON cb.schedule_id = cs.id
+                    WHERE cb.id = %s AND cb.user_id = %s AND cb.status = 'booked'
+                    FOR UPDATE OF cb
+                    """,
+                    (booking_id, user_id),
+                )
+                booking = cursor.fetchone()
 
-        cancel_hours = get_int_setting(cursor, "class_cancel_hours", 1)
-        class_datetime = class_start_datetime(booking["class_date"], booking["start_time"])
-        if datetime.now() > class_datetime - timedelta(hours=cancel_hours):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "CANCEL_TOO_LATE",
-                    "message": f"Pembatalan harus dilakukan minimal {cancel_hours} jam sebelum kelas",
-                },
-            )
+                if not booking:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
+                    )
 
-        if cancel_and_refund_bookings(cursor, [booking], "Dibatalkan oleh member") != 1:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"error_code": "BOOKING_ALREADY_PROCESSED", "message": "Booking sudah diproses"},
-            )
+                cancel_hours = get_int_setting(cursor, "class_cancel_hours", 1)
+                class_datetime = class_start_datetime(booking["class_date"], booking["start_time"])
+                if datetime.now() > class_datetime - timedelta(hours=cancel_hours):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "error_code": "CANCEL_TOO_LATE",
+                            "message": f"Pembatalan harus dilakukan minimal {cancel_hours} jam sebelum kelas",
+                        },
+                    )
 
-        conn.commit()
+                if cancel_and_refund_bookings(cursor, [booking], "Dibatalkan oleh member") != 1:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={"error_code": "BOOKING_ALREADY_PROCESSED", "message": "Booking sudah diproses"},
+                    )
+
+                promoted = promote_waitlist(conn, cursor, booking["schedule_id"], booking["class_date"])
+                conn.commit()
+                break
+            except Exception as e:
+                if attempt < 2 and is_retryable_lock_error(e):
+                    conn.rollback()
+                    continue
+                raise
 
         return {
             "success": True,
             "message": "Booking berhasil dibatalkan",
+            "data": {"waitlist_promoted": len(promoted["promoted"])},
         }
 
     except HTTPException:
@@ -1002,6 +1313,250 @@ def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error_code": "CANCEL_BOOKING_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+# ============== Waitlist ==============
+
+@router.post("/waitlist")
+def join_waitlist(
+    request: JoinWaitlistRequest,
+    auth: dict = Depends(verify_bearer_token),
+    branch_id: Optional[int] = Depends(get_branch_id),
+):
+    """Join the waitlist of a FULL session (no credit taken now). Requires a currently
+    valid class access for that class type/date. Queue length is capped at capacity."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    user_id = auth["user_id"]
+    try:
+        for attempt in range(3):
+            try:
+                schedule = lock_schedule(cursor, request.schedule_id)
+                if not schedule or not schedule["is_active"] or not schedule["class_type_active"]:
+                    raise _bad_request("SCHEDULE_NOT_FOUND", "Jadwal kelas tidak ditemukan",
+                                       status.HTTP_404_NOT_FOUND)
+                if branch_id and schedule["branch_id"] != branch_id:
+                    raise _bad_request(
+                        "BRANCH_MISMATCH",
+                        "Jadwal kelas ini berada di cabang lain. Pilih cabang yang sesuai terlebih dahulu.",
+                    )
+                validate_booking_window(cursor, schedule, request.class_date)
+                if get_cancelled_sessions(cursor, [request.schedule_id], request.class_date, request.class_date):
+                    raise _bad_request("SESSION_CANCELLED", "Sesi kelas ini dibatalkan oleh studio")
+
+                cursor.execute(
+                    """
+                    SELECT id FROM class_bookings
+                    WHERE user_id = %s AND schedule_id = %s AND class_date = %s AND status != 'cancelled'
+                    """,
+                    (user_id, request.schedule_id, request.class_date),
+                )
+                if cursor.fetchone():
+                    raise _bad_request("ALREADY_BOOKED", "Anda sudah booking kelas ini")
+
+                cursor.execute(
+                    """
+                    SELECT id, user_id FROM class_waitlist
+                    WHERE schedule_id = %s AND class_date = %s AND status = 'waiting'
+                    ORDER BY id ASC
+                    """,
+                    (request.schedule_id, request.class_date),
+                )
+                queue = cursor.fetchall()
+                if queue and count_occupied_seats(cursor, request.schedule_id, request.class_date) \
+                        < schedule["capacity"]:
+                    # A seat was freed by a path without a promotion hook: serve the queue
+                    # first and persist that result even if this join is then refused.
+                    promote_waitlist(conn, cursor, request.schedule_id, request.class_date)
+                    conn.commit()
+                    schedule = lock_schedule(cursor, request.schedule_id)
+                    cursor.execute(
+                        """
+                        SELECT id, user_id FROM class_waitlist
+                        WHERE schedule_id = %s AND class_date = %s AND status = 'waiting'
+                        ORDER BY id ASC
+                        """,
+                        (request.schedule_id, request.class_date),
+                    )
+                    queue = cursor.fetchall()
+                if any(q["user_id"] == user_id for q in queue):
+                    raise _bad_request("ALREADY_WAITLISTED", "Kamu sudah ada di waitlist kelas ini")
+
+                if count_occupied_seats(cursor, request.schedule_id, request.class_date) < schedule["capacity"]:
+                    raise _bad_request("SEATS_AVAILABLE", "Masih ada kursi kosong, silakan booking langsung")
+                if len(queue) >= schedule["capacity"]:
+                    raise _bad_request("WAITLIST_FULL", "Waitlist kelas ini sudah penuh")
+
+                if not list_class_access_options(cursor, user_id, schedule["class_type_id"], request.class_date):
+                    raise _bad_request(
+                        "NO_CLASS_ACCESS",
+                        "Butuh paket kelas: kamu belum punya akses kelas yang berlaku untuk kelas ini.",
+                    )
+
+                cursor.execute(
+                    """
+                    INSERT INTO class_waitlist (schedule_id, class_date, user_id, branch_id, status, created_at)
+                    VALUES (%s, %s, %s, %s, 'waiting', %s)
+                    """,
+                    (request.schedule_id, request.class_date, user_id, schedule["branch_id"], datetime.now()),
+                )
+                waitlist_id = cursor.lastrowid
+                position = len(queue) + 1
+                conn.commit()
+                break
+            except Exception as e:
+                if attempt < 2 and is_retryable_lock_error(e):
+                    conn.rollback()
+                    continue
+                raise
+
+        return {
+            "success": True,
+            "message": f"Kamu masuk waitlist (#{position}). Kredit dipotong otomatis saat dapat kursi.",
+            "data": {
+                "waitlist_id": waitlist_id,
+                "position": position,
+                "class_name": schedule["class_name"],
+                "class_date": str(request.class_date),
+                "start_time": str(schedule["start_time"]),
+            },
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        if is_duplicate_key_error(e):
+            raise _bad_request("ALREADY_WAITLISTED", "Kamu sudah ada di waitlist kelas ini")
+        logger.error(f"Error joining waitlist: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "JOIN_WAITLIST_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.delete("/waitlist/{waitlist_id}")
+def leave_waitlist(waitlist_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Leave the waitlist (any time before the class starts)."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT w.id, w.class_date, cs.start_time
+            FROM class_waitlist w
+            JOIN class_schedules cs ON cs.id = w.schedule_id
+            WHERE w.id = %s AND w.user_id = %s AND w.status = 'waiting'
+            FOR UPDATE OF w
+            """,
+            (waitlist_id, auth["user_id"]),
+        )
+        entry = cursor.fetchone()
+        if not entry:
+            raise _bad_request("WAITLIST_NOT_FOUND", "Data waitlist tidak ditemukan atau sudah diproses",
+                               status.HTTP_404_NOT_FOUND)
+        now = datetime.now()
+        if now >= class_start_datetime(entry["class_date"], entry["start_time"]):
+            cursor.execute(
+                "UPDATE class_waitlist SET status = 'expired', status_note = 'Kelas sudah dimulai', "
+                "updated_at = %s WHERE id = %s AND status = 'waiting'",
+                (now, waitlist_id),
+            )
+            conn.commit()
+            raise _bad_request("CLASS_STARTED", "Kelas sudah dimulai, waitlist sudah berakhir")
+        cursor.execute(
+            "UPDATE class_waitlist SET status = 'left', left_at = %s, updated_at = %s "
+            "WHERE id = %s AND status = 'waiting'",
+            (now, now, waitlist_id),
+        )
+        if cursor.rowcount != 1:
+            raise _bad_request("WAITLIST_NOT_FOUND", "Data waitlist sudah diproses", status.HTTP_409_CONFLICT)
+        conn.commit()
+        return {"success": True, "message": "Kamu keluar dari waitlist"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error leaving waitlist: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "LEAVE_WAITLIST_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.get("/waitlist/my")
+def get_my_waitlist(
+    include_history: bool = Query(False, description="Sertakan entri promoted/left/skipped/expired"),
+    limit: int = Query(30, ge=1, le=100),
+    auth: dict = Depends(verify_bearer_token),
+):
+    """My waitlist entries. Default: active (waiting) entries with live position."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    user_id = auth["user_id"]
+    try:
+        if expire_started_waitlist(cursor, user_id):
+            conn.commit()
+        status_sql = "" if include_history else " AND w.status = 'waiting'"
+        cursor.execute(
+            f"""
+            SELECT w.id, w.schedule_id, w.class_date, w.status, w.booking_id, w.status_note,
+                   w.promoted_at, w.left_at, w.created_at,
+                   cs.start_time, cs.end_time, cs.room, cs.capacity, cs.class_type_id,
+                   ct.name AS class_name, ct.color,
+                   u.name AS trainer_name, COALESCE((SELECT file_path FROM images WHERE category = 'pt' AND reference_id = t.id AND is_active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1), u.avatar) AS trainer_photo,
+                   br.name AS branch_name, br.code AS branch_code,
+                   (SELECT COUNT(*) FROM class_waitlist w2
+                    WHERE w2.schedule_id = w.schedule_id AND w2.class_date = w.class_date
+                      AND w2.status = 'waiting' AND w2.id <= w.id) AS position,
+                   (SELECT COUNT(*) FROM class_waitlist w3
+                    WHERE w3.schedule_id = w.schedule_id AND w3.class_date = w.class_date
+                      AND w3.status = 'waiting') AS waitlist_count
+            FROM class_waitlist w
+            JOIN class_schedules cs ON cs.id = w.schedule_id
+            JOIN class_types ct ON ct.id = cs.class_type_id
+            LEFT JOIN trainers t ON cs.trainer_id = t.id
+            LEFT JOIN users u ON t.user_id = u.id
+            LEFT JOIN branches br ON br.id = cs.branch_id
+            WHERE w.user_id = %s{status_sql}
+            ORDER BY (w.status = 'waiting') DESC,
+                     CASE WHEN w.status = 'waiting' THEN w.class_date END ASC,
+                     CASE WHEN w.status = 'waiting' THEN cs.start_time END ASC,
+                     w.id DESC
+            LIMIT %s
+            """,
+            (user_id, limit),
+        )
+        rows = cursor.fetchall()
+        for r in rows:
+            r["class_date"] = str(r["class_date"])
+            r["start_time"] = str(r["start_time"])
+            r["end_time"] = str(r["end_time"])
+            for k in ("promoted_at", "left_at", "created_at"):
+                if r.get(k):
+                    r[k] = r[k].isoformat()
+            if r["status"] != "waiting":
+                r["position"] = None
+            r["position"] = int(r["position"]) if r["position"] is not None else None
+            r["waitlist_count"] = int(r["waitlist_count"] or 0)
+        return {"success": True, "data": rows}
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error getting my waitlist: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "GET_WAITLIST_FAILED", "message": str(e)},
         )
     finally:
         cursor.close()
@@ -1066,7 +1621,7 @@ def get_my_bookings(
                       AND reference_id = ct.id
                     ORDER BY sort_order ASC, id ASC
                     LIMIT 1) as class_image,
-                   u.name as trainer_name,
+                   u.name as trainer_name, COALESCE((SELECT file_path FROM images WHERE category = 'pt' AND reference_id = t.id AND is_active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1), u.avatar) as trainer_photo,
                    br.name as branch_name, br.code as branch_code
             FROM class_bookings cb
             JOIN class_schedules cs ON cb.schedule_id = cs.id
@@ -1089,6 +1644,8 @@ def get_my_bookings(
             end_dt = class_start_datetime(b["class_date"], b["end_time"])
             b["is_past"] = now >= end_dt
             b["can_cancel"] = b["status"] == "booked" and now <= start_dt - timedelta(hours=cancel_hours)
+            b["cancel_deadline"] = (start_dt - timedelta(hours=cancel_hours)).isoformat()
+            b["is_ongoing"] = start_dt <= now < end_dt
             b["start_time"] = str(b["start_time"])
             b["end_time"] = str(b["end_time"])
 
@@ -1150,138 +1707,16 @@ def get_class_packages(auth: dict = Depends(verify_bearer_token)):
         conn.close()
 
 
-@router.post("/packages/purchase")
-def purchase_class_pass(
-    request: PurchaseClassPassRequest,
-    auth: dict = Depends(verify_bearer_token),
-    branch_id: int = Depends(require_branch_id),
-):
-    """Purchase a class pass"""
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
-    try:
-        # Validate package
-        cursor.execute(
-            "SELECT * FROM class_packages WHERE id = %s AND is_active = 1",
-            (request.class_package_id,),
-        )
-        package = cursor.fetchone()
-
-        if not package:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "PACKAGE_NOT_FOUND", "message": "Paket kelas tidak ditemukan"},
-            )
-
-        # Get tax settings
-        cursor.execute("SELECT `key`, `value` FROM settings WHERE `key` IN ('tax_enabled', 'tax_percentage')")
-        settings = {row["key"]: row["value"] for row in cursor.fetchall()}
-        tax_enabled = settings.get("tax_enabled", "false") == "true"
-        tax_percentage = float(settings.get("tax_percentage", "0"))
-
-        # Calculate pricing
-        subtotal = float(package["price"])
-        tax_amount = subtotal * (tax_percentage / 100) if tax_enabled else 0
-        grand_total = subtotal + tax_amount
-
-        # Create transaction
-        transaction_code = _generate_transaction_code()
-        cursor.execute(
-            """
-            INSERT INTO transactions
-            (transaction_code, user_id, branch_id, subtotal, subtotal_after_discount,
-             tax_percentage, tax_amount, grand_total, payment_method, payment_status,
-             paid_amount, paid_at, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                transaction_code,
-                auth["user_id"],
-                branch_id,
-                subtotal,
-                subtotal,
-                tax_percentage if tax_enabled else 0,
-                tax_amount,
-                grand_total,
-                request.payment_method,
-                "paid",
-                grand_total,
-                datetime.now(),
-                datetime.now(),
-            ),
-        )
-        transaction_id = cursor.lastrowid
-
-        # Create transaction item
-        cursor.execute(
-            """
-            INSERT INTO transaction_items
-            (transaction_id, item_type, item_id, item_name, quantity, unit_price, subtotal, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                transaction_id,
-                "class_pass",
-                package["id"],
-                package["name"],
-                1,
-                subtotal,
-                subtotal,
-                datetime.now(),
-            ),
-        )
-
-        # Create member class pass
-        start_date = date.today()
-        expire_date = start_date + timedelta(days=package["valid_days"])
-
-        cursor.execute(
-            """
-            INSERT INTO member_class_passes
-            (user_id, class_package_id, transaction_id,
-             total_classes, used_classes, start_date, expire_date, status, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                auth["user_id"],
-                package["id"],
-                transaction_id,
-                package["class_count"],
-                0,
-                start_date,
-                expire_date,
-                "active",
-                datetime.now(),
-            ),
-        )
-        class_pass_id = cursor.lastrowid
-
-        conn.commit()
-
-        return {
-            "success": True,
-            "message": "Class pass berhasil dibeli",
-            "data": {
-                "class_pass_id": class_pass_id,
-                "transaction_id": transaction_id,
-                "transaction_code": transaction_code,
-                "package_name": package["name"],
-                "total_classes": package["class_count"],
-                "expire_date": str(expire_date),
-                "total_paid": grand_total,
-            },
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"Error purchasing class pass: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "CLASS_PASS_PURCHASE_FAILED", "message": str(e)},
-        )
-    finally:
-        cursor.close()
-        conn.close()
+@router.post("/packages/purchase", deprecated=True)
+def purchase_class_pass(auth: dict = Depends(verify_bearer_token)):
+    """Legacy endpoint (dihapus): dulu langsung membuat transaksi `paid` + class pass
+    `active` tanpa pembayaran apa pun. Class pass wajib dibeli lewat checkout Shop
+    (POST /api/member/transactions/checkout) agar pembayaran diverifikasi dulu."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "error_code": "ENDPOINT_REMOVED",
+            "message": "Pembelian class pass dilakukan melalui menu Shop",
+            "redirect": "/api/member/transactions/checkout",
+        },
+    )

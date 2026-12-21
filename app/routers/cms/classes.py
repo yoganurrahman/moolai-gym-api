@@ -24,6 +24,9 @@ from app.routers.member.classes import (
     perform_class_booking,
     is_duplicate_key_error,
     is_retryable_lock_error,
+    promote_waitlist,
+    promote_waitlist_for_schedule,
+    expire_waitlist,
 )
 
 logger = logging.getLogger(__name__)
@@ -642,6 +645,9 @@ def create_schedule(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        # Staff/role terbatas hanya boleh membuat jadwal di cabangnya sendiri
+        _ensure_staff_branch(cursor, auth, request.branch_id)
+
         if request.is_active:
             _validate_schedule_slot(
                 cursor,
@@ -739,6 +745,11 @@ def update_schedule(
                 detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Jadwal tidak ditemukan"},
             )
 
+        # Staff/role terbatas: jadwal lama DAN cabang tujuan harus dalam cakupannya
+        _ensure_staff_branch(cursor, auth, current["branch_id"])
+        if request.branch_id is not None and request.branch_id != current["branch_id"]:
+            _ensure_staff_branch(cursor, auth, request.branch_id)
+
         merged = {
             "branch_id": request.branch_id if request.branch_id is not None else current["branch_id"],
             "class_type_id": request.class_type_id if request.class_type_id is not None else current["class_type_id"],
@@ -775,11 +786,17 @@ def update_schedule(
             raise _http("INVALID_TIME", "Jam selesai harus setelah jam mulai")
 
         cancelled = 0
+        waitlist_expired = 0
         if structural_change or deactivating:
             cancelled = _guard_future_bookings(
                 cursor, "cb.schedule_id = %s", [schedule_id],
                 request.cancel_future_bookings, request.cancel_reason,
                 "Jadwal kelas diubah oleh admin" if structural_change else "Jadwal kelas dinonaktifkan oleh admin",
+            )
+            # The queued sessions no longer exist as they were: close their waitlist
+            waitlist_expired = expire_waitlist(
+                cursor, schedule_id, None,
+                "Jadwal kelas diubah" if structural_change else "Jadwal kelas dinonaktifkan",
             )
 
         if request.capacity is not None and request.capacity < current["capacity"]:
@@ -846,13 +863,24 @@ def update_schedule(
             f"UPDATE class_schedules SET {', '.join(update_fields)} WHERE id = %s",
             params,
         )
+
+        # Capacity increased: offer the new seats to waiting members (same transaction)
+        promoted = 0
+        if (request.capacity is not None and request.capacity > current["capacity"]
+                and merged["is_active"] and not structural_change):
+            promoted = len(promote_waitlist_for_schedule(conn, cursor, schedule_id)["promoted"])
         conn.commit()
 
         return {
             "success": True,
             "message": "Jadwal berhasil diupdate"
-            + (f" ({cancelled} booking dibatalkan & kuota dikembalikan)" if cancelled else ""),
-            "data": {"cancelled_bookings": cancelled},
+            + (f" ({cancelled} booking dibatalkan & kuota dikembalikan)" if cancelled else "")
+            + (f" ({promoted} member waitlist mendapat kursi)" if promoted else ""),
+            "data": {
+                "cancelled_bookings": cancelled,
+                "waitlist_promoted": promoted,
+                "waitlist_expired": waitlist_expired,
+            },
         }
 
     except HTTPException:
@@ -899,17 +927,21 @@ def delete_schedule(
     cursor = conn.cursor(dictionary=True)
 
     try:
-        cursor.execute("SELECT id FROM class_schedules WHERE id = %s FOR UPDATE", (schedule_id,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT id, branch_id FROM class_schedules WHERE id = %s FOR UPDATE", (schedule_id,))
+        sched_row = cursor.fetchone()
+        if not sched_row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Jadwal tidak ditemukan"},
             )
+        # Staff/role terbatas hanya boleh menghapus jadwal cabangnya sendiri
+        _ensure_staff_branch(cursor, auth, sched_row["branch_id"])
 
         cancelled = _guard_future_bookings(
             cursor, "cb.schedule_id = %s", [schedule_id],
             cancel_future_bookings, reason, "Jadwal kelas dihapus oleh admin",
         )
+        expire_waitlist(cursor, schedule_id, None, "Jadwal kelas dihapus")
 
         cursor.execute(
             "UPDATE class_schedules SET is_active = 0, updated_at = %s WHERE id = %s",
@@ -1051,7 +1083,7 @@ def _schedules_for_date(cursor, class_date: date, branch_id: Optional[int]):
     the single seat rule (booked + attended + no_show) and session-cancel info."""
     day_of_week_sunday = (class_date.weekday() + 1) % 7
     branch_filter = ""
-    params = [class_date, class_date, class_date, class_date, day_of_week_sunday]
+    params = [class_date, class_date, class_date, class_date, class_date, day_of_week_sunday]
     if branch_id:
         branch_filter = " AND cs.branch_id = %s"
         params.append(branch_id)
@@ -1071,6 +1103,9 @@ def _schedules_for_date(cursor, class_date: date, branch_id: Optional[int]):
                (SELECT COUNT(*) FROM class_bookings cb
                 WHERE cb.schedule_id = cs.id AND cb.class_date = %s
                 AND cb.status = 'no_show') as no_show_count,
+               (SELECT COUNT(*) FROM class_waitlist w
+                WHERE w.schedule_id = cs.id AND w.class_date = %s
+                AND w.status = 'waiting') as waitlist_count,
                scx.reason AS session_cancel_reason,
                (scx.id IS NOT NULL) AS is_cancelled
         FROM class_schedules cs
@@ -1216,6 +1251,7 @@ def get_bookings_calendar(
         # Batch seat counts + cancelled sessions for the whole range
         counts = {}
         cancelled_sessions = {}
+        waitlist_counts = {}
         schedule_ids = [s["schedule_id"] for s in active_schedules]
         if schedule_ids:
             placeholders = ",".join(["%s"] * len(schedule_ids))
@@ -1239,6 +1275,17 @@ def get_bookings_calendar(
             )
             for r in cursor.fetchall():
                 cancelled_sessions[(r["schedule_id"], str(r["class_date"]))] = r["reason"]
+            cursor.execute(
+                f"""
+                SELECT schedule_id, class_date, COUNT(*) AS cnt FROM class_waitlist
+                WHERE schedule_id IN ({placeholders}) AND class_date BETWEEN %s AND %s
+                  AND status = 'waiting'
+                GROUP BY schedule_id, class_date
+                """,
+                schedule_ids + [start_date, end_date],
+            )
+            for r in cursor.fetchall():
+                waitlist_counts[(r["schedule_id"], str(r["class_date"]))] = r["cnt"]
 
         schedules_by_date = {}
         current = start_date
@@ -1259,6 +1306,7 @@ def get_bookings_calendar(
                         "capacity": s["capacity"],
                         "trainer_name": s["trainer_name"],
                         "booked_count": counts.get(key, 0),
+                        "waitlist_count": waitlist_counts.get(key, 0),
                         "is_cancelled": key in cancelled_sessions,
                     })
             current += timedelta(days=1)
@@ -1324,6 +1372,22 @@ def get_bookings_by_date(
                 for k in ("booked_at", "attended_at"):
                     if m.get(k):
                         m[k] = str(m[k])
+            cursor.execute(
+                """
+                SELECT w.id, w.user_id, w.created_at, u.name AS member_name, u.phone AS member_phone
+                FROM class_waitlist w
+                JOIN users u ON u.id = w.user_id
+                WHERE w.schedule_id = %s AND w.class_date = %s AND w.status = 'waiting'
+                ORDER BY w.id ASC
+                """,
+                (s["schedule_id"], class_date),
+            )
+            s["waitlist"] = cursor.fetchall()
+            for i, w in enumerate(s["waitlist"], start=1):
+                w["position"] = i
+                if w.get("created_at"):
+                    w["created_at"] = str(w["created_at"])
+            s["waitlist_count"] = len(s["waitlist"])
 
         return {
             "success": True,
@@ -1460,26 +1524,45 @@ def cancel_booking_admin(
     cursor = conn.cursor(dictionary=True)
 
     try:
-        booking = _lock_booking(cursor, booking_id)
-        if booking:
-            _ensure_staff_branch(cursor, auth, booking["schedule_branch_id"])
-        if not booking or booking["status"] != "booked":
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
-            )
+        promoted = []
+        for attempt in range(3):
+            try:
+                cursor.execute("SELECT schedule_id FROM class_bookings WHERE id = %s", (booking_id,))
+                ref = cursor.fetchone()
+                if ref:
+                    # Fresh snapshot + schedule lock first (same lock order as booking)
+                    conn.commit()
+                    lock_schedule(cursor, ref["schedule_id"])
+                booking = _lock_booking(cursor, booking_id) if ref else None
+                if booking:
+                    _ensure_staff_branch(cursor, auth, booking["schedule_branch_id"])
+                if not booking or booking["status"] != "booked":
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail={"error_code": "BOOKING_NOT_FOUND", "message": "Booking tidak ditemukan"},
+                    )
 
-        done = cancel_and_refund_bookings(
-            cursor, [booking], (reason or "").strip() or "Dibatalkan oleh staff"
-        )
-        if done != 1:
-            raise _http("BOOKING_ALREADY_PROCESSED", "Booking sudah diproses", status.HTTP_409_CONFLICT)
+                done = cancel_and_refund_bookings(
+                    cursor, [booking], (reason or "").strip() or "Dibatalkan oleh staff"
+                )
+                if done != 1:
+                    raise _http("BOOKING_ALREADY_PROCESSED", "Booking sudah diproses", status.HTTP_409_CONFLICT)
 
-        conn.commit()
+                # Freed seat -> first waiting member (FIFO), same transaction
+                promoted = promote_waitlist(conn, cursor, booking["schedule_id"], booking["class_date"])["promoted"]
+                conn.commit()
+                break
+            except Exception as e:
+                if attempt < 2 and is_retryable_lock_error(e):
+                    conn.rollback()
+                    continue
+                raise
 
         return {
             "success": True,
-            "message": "Booking berhasil dibatalkan dan kuota dikembalikan",
+            "message": "Booking berhasil dibatalkan dan kuota dikembalikan"
+            + (f". {len(promoted)} member waitlist mendapat kursi" if promoted else ""),
+            "data": {"waitlist_promoted": len(promoted)},
         }
 
     except HTTPException:
@@ -1526,6 +1609,12 @@ def cancel_class_session(request: CancelSessionRequest, auth: dict = Depends(ver
         bookings = cursor.fetchall()
         reason = request.reason.strip()
         cancelled = cancel_and_refund_bookings(cursor, bookings, f"Sesi dibatalkan: {reason}")
+        # Whole session cancelled: no promotion, the waitlist simply ends
+        waitlist_expired = expire_waitlist(
+            cursor, request.schedule_id, request.class_date, f"Sesi dibatalkan: {reason}",
+            notify=True, class_name=schedule["class_name"], start_time=schedule["start_time"],
+            branch_id=schedule["branch_id"],
+        )
 
         cursor.execute(
             """
@@ -1542,7 +1631,7 @@ def cancel_class_session(request: CancelSessionRequest, auth: dict = Depends(ver
         return {
             "success": True,
             "message": f"Sesi kelas dibatalkan. {cancelled} booking dibatalkan & kuota dikembalikan",
-            "data": {"cancelled_bookings": cancelled},
+            "data": {"cancelled_bookings": cancelled, "waitlist_expired": waitlist_expired},
         }
 
     except HTTPException:

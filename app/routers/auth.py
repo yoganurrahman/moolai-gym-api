@@ -16,7 +16,7 @@ from app.middleware import (
 )
 from app.utils.helpers import hash_password, verify_password
 from app.utils.otp import create_otp, verify_otp, OTPRateLimitError
-from app.utils.access import is_cms_role
+from app.utils.access import get_app_area
 from app.utils.email import send_registration_otp_email, send_welcome_email, send_otp_email
 
 logger = logging.getLogger(__name__)
@@ -106,12 +106,7 @@ def _accessible_branches(cursor, user_id: int):
 
 def _app_area(role_name: str, permissions) -> str:
     """Which app area a user lands in: trainer -> trainer, CMS perms -> cms, else member."""
-    name = (role_name or "member").lower()
-    if name == "trainer":
-        return "trainer"
-    if is_cms_role(name, permissions):
-        return "cms"
-    return "member"
+    return get_app_area(role_name, permissions)
 
 
 class VerifyRegisterRequest(BaseModel):
@@ -336,7 +331,7 @@ def login(request: LoginRequest):
             SELECT u.id, u.name, u.email, u.password, u.phone, u.is_active,
                    u.role_id, u.token_version, u.failed_login_attempts, u.locked_until,
                    u.has_pin, u.default_branch_id,
-                   r.name as role_name
+                   r.name as role_name, r.is_active as role_is_active
             FROM users u
             LEFT JOIN roles r ON u.role_id = r.id
             WHERE u.email = %s
@@ -417,6 +412,16 @@ def login(request: LoginRequest):
                         "message": f"Email atau password salah. Sisa percobaan: {remaining_attempts}",
                     },
                 )
+
+        # Role nonaktif: login ditolak (dicek setelah password benar)
+        if user["role_is_active"] is not None and not user["role_is_active"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "ROLE_INACTIVE",
+                    "message": "Role akun Anda sedang nonaktif. Hubungi administrator.",
+                },
+            )
 
         # Reset failed attempts and update token version
         new_token_version = (user["token_version"] or 0) + 1
@@ -840,7 +845,7 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
             """
             SELECT u.id, u.name, u.email, u.phone, u.is_active, u.default_branch_id,
                    u.created_at, u.has_pin,
-                   r.id as role_id, r.name as role_name,
+                   r.id as role_id, r.name as role_name, r.is_active as role_is_active,
                    b.code as default_branch_code, b.name as default_branch_name
             FROM users u
             LEFT JOIN roles r ON u.role_id = r.id
@@ -857,17 +862,20 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
                 detail={"error_code": "USER_NOT_FOUND", "message": "User tidak ditemukan"},
             )
 
-        # Get permissions
-        cursor.execute(
-            """
-            SELECT p.name, p.description
-            FROM role_permissions rp
-            JOIN permissions p ON rp.permission_id = p.id
-            WHERE rp.role_id = %s
-            """,
-            (user["role_id"],),
-        )
-        permissions = cursor.fetchall()
+        # Get permissions (role nonaktif = tanpa permission)
+        permissions = []
+        if user["role_id"] is not None and user["role_is_active"]:
+            cursor.execute(
+                """
+                SELECT p.name, p.description
+                FROM role_permissions rp
+                JOIN permissions p ON rp.permission_id = p.id
+                WHERE rp.role_id = %s
+                """,
+                (user["role_id"],),
+            )
+            permissions = cursor.fetchall()
+        permission_names = [p["name"] for p in permissions]
 
         # Format datetime
         if user["created_at"]:
@@ -904,12 +912,15 @@ def get_current_user(auth: dict = Depends(verify_bearer_token)):
                     "id": user["role_id"],
                     "name": user["role_name"],
                 },
+                # Field datar yang sama dengan respons login
+                "role_name": user["role_name"] or "member",
                 "permissions": permissions,
+                "permission_names": permission_names,
                 "default_branch": default_branch,
                 "has_pin": bool(user.get("has_pin")),
                 "branches": accessible_branches,
                 "branch_restricted": branch_scope["restricted"],
-                "app_area": _app_area(user["role_name"], [p["name"] for p in permissions]),
+                "app_area": _app_area(user["role_name"], permission_names),
                 "created_at": user["created_at"],
             },
         }

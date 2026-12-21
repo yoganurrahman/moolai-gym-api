@@ -78,7 +78,15 @@ def generate_qr_token(
             else:
                 # Validasi awal (divalidasi ulang saat scan)
                 checkin_service.check_cooldown(cursor, user_id, "Anda")
-                checkin_service.find_valid_membership(cursor, user_id, subject="Anda")
+                try:
+                    checkin_service.find_valid_membership(cursor, user_id, subject="Anda")
+                except HTTPException:
+                    # Tanpa membership (class pass / PT saja) tetap boleh QR gym bila datang
+                    # untuk kelas/PT hari ini di cabang ini (jendela kedatangan / kehadiran)
+                    if not any(it["arrival_open"] or it["attendance_open"]
+                               for it in checkin_service.find_today_bookings(cursor, user_id, branch_id)):
+                        raise
+                    message = "Tunjukkan QR ini ke staff — kedatanganmu untuk kelas/PT akan dicatat"
         else:
             if not request.booking_id:
                 label = "kelas" if request.checkin_type == "class_only" else "PT"

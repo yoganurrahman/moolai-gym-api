@@ -23,13 +23,18 @@ from app.tasks.nightly_jobs import (
     job_expire_pt_packages,
     job_expire_pending_transactions,
     job_resume_paused_subscriptions,
+    job_expire_class_waitlist,
+    job_auto_attend,
 )
 
-# Urutan penting: no-show sebelum pass/PT completed; unfreeze sebelum expire;
+# Urutan penting: auto_attend sebelum no-show (booking yang sudah datang tidak jadi no-show);
+# no-show sebelum pass/PT completed; unfreeze sebelum expire;
 # expire sebelum auto-renew; reminder terakhir.
 JOBS = {
+    "auto_attend": job_auto_attend,
     "auto_checkout": job_auto_checkout,
     "auto_no_show": job_auto_no_show,
+    "expire_class_waitlist": job_expire_class_waitlist,
     "auto_unfreeze": job_auto_unfreeze_memberships,
     "expire_memberships": job_expire_memberships,
     "expire_class_passes": job_expire_class_passes,

@@ -10,6 +10,12 @@ from pydantic import BaseModel, Field, EmailStr
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, assert_can_set_own_default_branch
+from app.services.profile_fields import (
+    PROFILE_SELECT,
+    OptionalProfileFields,
+    apply_optional_profile_fields,
+    format_profile_fields,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -18,12 +24,9 @@ router = APIRouter(prefix="/profile", tags=["Member - Profile"])
 
 # ============== Request Models ==============
 
-class UpdateProfileRequest(BaseModel):
+class UpdateProfileRequest(OptionalProfileFields):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     phone: Optional[str] = Field(None, pattern=r"^[0-9+\-\s]{8,15}$")
-    address: Optional[str] = None
-    birth_date: Optional[str] = None
-    gender: Optional[str] = Field(None, pattern=r"^(male|female)$")
 
 
 class SetDefaultBranchRequest(BaseModel):
@@ -40,8 +43,8 @@ def get_my_profile(auth: dict = Depends(verify_bearer_token)):
 
     try:
         cursor.execute(
-            """
-            SELECT u.id, u.email, u.name, u.phone, u.address, u.date_of_birth, u.gender,
+            f"""
+            SELECT u.id, u.email, u.name, u.phone, {PROFILE_SELECT},
                    u.avatar, u.has_pin, u.default_branch_id, u.created_at,
                    b.code as default_branch_code, b.name as default_branch_name, b.city as default_branch_city
             FROM users u
@@ -59,6 +62,7 @@ def get_my_profile(auth: dict = Depends(verify_bearer_token)):
             )
 
         user["has_pin"] = bool(user.get("has_pin"))
+        format_profile_fields(user)
 
         # Build default branch info
         default_branch = None
@@ -128,15 +132,7 @@ def update_my_profile(request: UpdateProfileRequest, auth: dict = Depends(verify
         if request.phone is not None:
             update_fields.append("phone = %s")
             params.append(request.phone)
-        if request.address is not None:
-            update_fields.append("address = %s")
-            params.append(request.address)
-        if request.birth_date is not None:
-            update_fields.append("date_of_birth = %s")
-            params.append(request.birth_date)
-        if request.gender is not None:
-            update_fields.append("gender = %s")
-            params.append(request.gender)
+        apply_optional_profile_fields(request, update_fields, params)
 
         if not update_fields:
             return {"success": True, "message": "Tidak ada perubahan"}
@@ -156,6 +152,9 @@ def update_my_profile(request: UpdateProfileRequest, auth: dict = Depends(verify
             "message": "Profil berhasil diupdate",
         }
 
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         logger.error(f"Error updating profile: {e}", exc_info=True)

@@ -14,6 +14,10 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission
+from app.utils.image_convert import (
+    ACCEPTED_MIME_TYPES, WEBP_EXT, WEBP_MIME, ImageConvertError,
+    convert_to_webp, validate_upload_type, webp_filename,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +25,8 @@ router = APIRouter(prefix="/images", tags=["Images"])
 
 # Upload directory
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads/images")
-ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"]
+# Semua upload dikonversi ke WebP (lihat app/utils/image_convert.py)
+ALLOWED_MIME_TYPES = ACCEPTED_MIME_TYPES
 MAX_FILE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", 5 * 1024 * 1024))  # 5MB default
 
 VALID_CATEGORIES = [
@@ -53,6 +58,30 @@ class ImageUpdate(BaseModel):
 def _ensure_upload_dir():
     """Pastikan folder upload ada"""
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+def _check_upload_type(file: UploadFile, label: Optional[str] = None):
+    """Validasi awal tipe file upload → HTTP 400 dengan pesan Indonesia"""
+    try:
+        validate_upload_type(file.content_type, file.filename)
+    except ImageConvertError as e:
+        msg = f"File '{label}': {e.message}" if label else e.message
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error_code": e.error_code, "message": msg},
+        )
+
+
+def _to_webp(file_content: bytes, label: Optional[str] = None):
+    """Konversi isi file ke WebP → (bytes, width, height); HTTP 400 bila bukan gambar valid"""
+    try:
+        return convert_to_webp(file_content)
+    except ImageConvertError as e:
+        msg = f"File '{label}': {e.message}" if label else e.message
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error_code": e.error_code, "message": msg},
+        )
 
 
 def _format_image(img: dict) -> dict:
@@ -345,14 +374,7 @@ def upload_image(
         )
 
     # Validate file type
-    if file.content_type not in ALLOWED_MIME_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error_code": "INVALID_FILE_TYPE",
-                "message": f"Tipe file tidak didukung. Tipe yang diizinkan: {', '.join(ALLOWED_MIME_TYPES)}",
-            },
-        )
+    _check_upload_type(file)
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -374,9 +396,13 @@ def upload_image(
                 },
             )
 
+        # Konversi ke WebP (selalu disimpan .webp)
+        webp_content, width, height = _to_webp(file_content)
+        file_size = len(webp_content)
+        stored_name = webp_filename(file.filename)
+
         # Generate unique filename
-        ext = os.path.splitext(file.filename)[1] if file.filename else ".jpg"
-        unique_name = f"{category}/{uuid.uuid4().hex}{ext}"
+        unique_name = f"{category}/{uuid.uuid4().hex}{WEBP_EXT}"
         file_path = os.path.join(UPLOAD_DIR, unique_name)
 
         # Ensure subdirectory exists
@@ -384,7 +410,7 @@ def upload_image(
 
         # Save file
         with open(file_path, "wb") as f:
-            f.write(file_content)
+            f.write(webp_content)
 
         # Parse dates
         parsed_start_date = None
@@ -423,9 +449,9 @@ def upload_image(
             """
             INSERT INTO images
             (category, reference_id, title, description, file_path, file_name,
-             file_size, mime_type, sort_order, is_active, start_date, end_date,
+             file_size, mime_type, width, height, sort_order, is_active, start_date, end_date,
              deep_link, platform, created_by, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 category,
@@ -433,9 +459,11 @@ def upload_image(
                 title,
                 description,
                 file_path,
-                file.filename,
+                stored_name,
                 file_size,
-                file.content_type,
+                WEBP_MIME,
+                width,
+                height,
                 sort_order,
                 1 if is_active else 0,
                 parsed_start_date,
@@ -456,9 +484,11 @@ def upload_image(
                 "id": image_id,
                 "category": category,
                 "file_path": file_path,
-                "file_name": file.filename,
+                "file_name": stored_name,
                 "file_size": file_size,
-                "mime_type": file.content_type,
+                "mime_type": WEBP_MIME,
+                "width": width,
+                "height": height,
             },
         }
 
@@ -520,14 +550,7 @@ def upload_multiple_images(
         _ensure_upload_dir()
 
         for idx, file in enumerate(files):
-            if file.content_type not in ALLOWED_MIME_TYPES:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "INVALID_FILE_TYPE",
-                        "message": f"File '{file.filename}' memiliki tipe yang tidak didukung",
-                    },
-                )
+            _check_upload_type(file, file.filename)
 
             file_content = file.file.read()
             file_size = len(file_content)
@@ -541,30 +564,36 @@ def upload_multiple_images(
                     },
                 )
 
-            ext = os.path.splitext(file.filename)[1] if file.filename else ".jpg"
-            unique_name = f"{category}/{uuid.uuid4().hex}{ext}"
+            # Konversi ke WebP (selalu disimpan .webp)
+            webp_content, width, height = _to_webp(file_content, file.filename)
+            file_size = len(webp_content)
+            stored_name = webp_filename(file.filename)
+
+            unique_name = f"{category}/{uuid.uuid4().hex}{WEBP_EXT}"
             file_path = os.path.join(UPLOAD_DIR, unique_name)
 
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
             with open(file_path, "wb") as f:
-                f.write(file_content)
+                f.write(webp_content)
             saved_files.append(file_path)
 
             cursor.execute(
                 """
                 INSERT INTO images
                 (category, reference_id, file_path, file_name, file_size,
-                 mime_type, sort_order, is_active, platform, created_by, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 mime_type, width, height, sort_order, is_active, platform, created_by, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     category,
                     reference_id,
                     file_path,
-                    file.filename,
+                    stored_name,
                     file_size,
-                    file.content_type,
+                    WEBP_MIME,
+                    width,
+                    height,
                     idx,
                     1,
                     platform,
@@ -575,9 +604,12 @@ def upload_multiple_images(
 
             uploaded.append({
                 "id": cursor.lastrowid,
-                "file_name": file.filename,
+                "file_name": stored_name,
                 "file_path": file_path,
                 "file_size": file_size,
+                "mime_type": WEBP_MIME,
+                "width": width,
+                "height": height,
             })
 
         conn.commit()
@@ -801,14 +833,7 @@ def replace_image_file(
     """Ganti file gambar tanpa mengubah metadata"""
     check_permission(auth, "image.update")
 
-    if file.content_type not in ALLOWED_MIME_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error_code": "INVALID_FILE_TYPE",
-                "message": f"Tipe file tidak didukung. Tipe yang diizinkan: {', '.join(ALLOWED_MIME_TYPES)}",
-            },
-        )
+    _check_upload_type(file)
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -835,27 +860,32 @@ def replace_image_file(
                 },
             )
 
+        # Konversi ke WebP (selalu disimpan .webp)
+        webp_content, width, height = _to_webp(file_content)
+        file_size = len(webp_content)
+        stored_name = webp_filename(file.filename)
+
         _ensure_upload_dir()
 
         # Generate new file path
-        ext = os.path.splitext(file.filename)[1] if file.filename else ".jpg"
-        unique_name = f"{image['category']}/{uuid.uuid4().hex}{ext}"
+        unique_name = f"{image['category']}/{uuid.uuid4().hex}{WEBP_EXT}"
         new_file_path = os.path.join(UPLOAD_DIR, unique_name)
         os.makedirs(os.path.dirname(new_file_path), exist_ok=True)
 
         # Save new file
         with open(new_file_path, "wb") as f:
-            f.write(file_content)
+            f.write(webp_content)
 
         # Update database
         old_file_path = image["file_path"]
         cursor.execute(
             """
             UPDATE images
-            SET file_path = %s, file_name = %s, file_size = %s, mime_type = %s, updated_at = %s
+            SET file_path = %s, file_name = %s, file_size = %s, mime_type = %s,
+                width = %s, height = %s, updated_at = %s
             WHERE id = %s
             """,
-            (new_file_path, file.filename, file_size, file.content_type, datetime.now(), image_id),
+            (new_file_path, stored_name, file_size, WEBP_MIME, width, height, datetime.now(), image_id),
         )
         conn.commit()
 
@@ -872,9 +902,11 @@ def replace_image_file(
             "data": {
                 "id": image_id,
                 "file_path": new_file_path,
-                "file_name": file.filename,
+                "file_name": stored_name,
                 "file_size": file_size,
-                "mime_type": file.content_type,
+                "mime_type": WEBP_MIME,
+                "width": width,
+                "height": height,
             },
         }
 

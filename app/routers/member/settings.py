@@ -2,11 +2,13 @@
 Member Settings Router - Public tax/service charge settings
 """
 import logging
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, status, Depends
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token
+from app.middleware import verify_bearer_token, get_branch_id
+from app.services.face_checkin_service import get_branch_checkin_settings
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +51,11 @@ def get_tax_settings(auth: dict = Depends(verify_bearer_token)):
 
 
 @router.get("/checkin")
-def get_checkin_settings(auth: dict = Depends(verify_bearer_token)):
-    """Get check-in related settings for member app"""
+def get_checkin_settings(
+    auth: dict = Depends(verify_bearer_token),
+    branch_id: Optional[int] = Depends(get_branch_id),
+):
+    """Get check-in related settings for member app (+ metode check-in aktif di cabang)"""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -62,9 +67,17 @@ def get_checkin_settings(auth: dict = Depends(verify_bearer_token)):
         rows = cursor.fetchall()
         settings = {row["key"]: row["value"] for row in rows}
 
+        # Cabang aktif: X-Branch-Id, fallback cabang default member
+        if not branch_id:
+            cursor.execute("SELECT default_branch_id FROM users WHERE id = %s", (auth["user_id"],))
+            user = cursor.fetchone()
+            branch_id = user["default_branch_id"] if user else None
+        methods = get_branch_checkin_settings(cursor, branch_id)
+
         return {
             "success": True,
             "data": {
+                **methods,
                 "checkin_cooldown_minutes": int(settings.get("checkin_cooldown_minutes", "60")),
                 "class_checkin_before_minutes": int(settings.get("class_checkin_before_minutes", "0")),
                 "pt_checkin_before_minutes": int(settings.get("pt_checkin_before_minutes", "0")),

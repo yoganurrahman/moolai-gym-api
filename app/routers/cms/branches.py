@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission
+from app.utils.branch_scope import ensure_branch_access
 
 logger = logging.getLogger(__name__)
 
@@ -333,7 +334,7 @@ def delete_branch(branch_id: int, auth: dict = Depends(verify_bearer_token)):
 @router.get("/{branch_id}/trainers")
 def get_branch_trainers(branch_id: int, auth: dict = Depends(verify_bearer_token)):
     """Get trainers assigned to a branch"""
-    check_permission(auth, "branch.view")
+    check_permission(auth, "trainer.view")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -344,6 +345,8 @@ def get_branch_trainers(branch_id: int, auth: dict = Depends(verify_bearer_token
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "BRANCH_NOT_FOUND", "message": "Cabang tidak ditemukan"},
             )
+        # Staff/role terbatas hanya boleh melihat trainer di cabangnya sendiri
+        ensure_branch_access(cursor, auth, branch_id)
 
         cursor.execute(
             """
@@ -492,7 +495,7 @@ def remove_trainer_from_branch(
 @router.get("/{branch_id}/stock")
 def get_branch_stock(branch_id: int, auth: dict = Depends(verify_bearer_token)):
     """Get product stock at a specific branch"""
-    check_permission(auth, "branch.view")
+    check_permission(auth, "product.view")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -503,6 +506,8 @@ def get_branch_stock(branch_id: int, auth: dict = Depends(verify_bearer_token)):
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "BRANCH_NOT_FOUND", "message": "Cabang tidak ditemukan"},
             )
+        # Staff/role terbatas hanya boleh melihat stok cabangnya sendiri
+        ensure_branch_access(cursor, auth, branch_id)
 
         cursor.execute(
             """
@@ -545,18 +550,35 @@ def update_branch_stock(
     request: UpdateBranchStockRequest,
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Update product stock at a specific branch"""
-    check_permission(auth, "branch.update")
+    """Set product stock at a specific branch (perubahan stok dicatat di product_stock_logs)"""
+    check_permission(auth, "product.update")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Check if stock record exists
+        cursor.execute("SELECT id FROM branches WHERE id = %s", (branch_id,))
+        if not cursor.fetchone():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "BRANCH_NOT_FOUND", "message": "Cabang tidak ditemukan"},
+            )
+        # Staff/role terbatas hanya boleh mengubah stok cabangnya sendiri
+        ensure_branch_access(cursor, auth, branch_id)
+
+        cursor.execute("SELECT id FROM products WHERE id = %s", (product_id,))
+        if not cursor.fetchone():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "PRODUCT_NOT_FOUND", "message": "Produk tidak ditemukan"},
+            )
+
+        # Check if stock record exists (dikunci agar stock_before akurat)
         cursor.execute(
-            "SELECT id, stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s",
+            "SELECT id, stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s FOR UPDATE",
             (branch_id, product_id),
         )
         existing = cursor.fetchone()
+        stock_before = existing["stock"] if existing else 0
 
         if existing:
             cursor.execute(
@@ -569,15 +591,44 @@ def update_branch_stock(
                 (branch_id, product_id, request.stock, request.min_stock),
             )
 
+        # Catat log stok (format sama dengan adjust-stock) bila jumlah stok berubah
+        delta = request.stock - stock_before
+        if delta != 0:
+            cursor.execute(
+                """
+                INSERT INTO product_stock_logs
+                (branch_id, product_id, type, quantity, stock_before, stock_after, reference_type, notes, created_by, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    branch_id,
+                    product_id,
+                    "in" if delta > 0 else "out",
+                    abs(delta),
+                    stock_before,
+                    request.stock,
+                    "adjustment",
+                    f"Set stok cabang manual ({stock_before} -> {request.stock})",
+                    auth["user_id"],
+                    datetime.now(),
+                ),
+            )
+
         conn.commit()
 
         return {
             "success": True,
             "message": "Stock berhasil diupdate",
-            "data": {"branch_id": branch_id, "product_id": product_id, "stock": request.stock},
+            "data": {
+                "branch_id": branch_id,
+                "product_id": product_id,
+                "stock": request.stock,
+                "stock_before": stock_before,
+            },
         }
 
     except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()

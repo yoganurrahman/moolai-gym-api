@@ -412,7 +412,9 @@ def get_trainer_statistics(
         total_class_sessions = cursor.fetchone()["total_class_sessions"]
 
         # Commission (keputusan #4): per sesi 'attended' / 'no_show'
-        #   nilai sesi = harga paket ÷ jumlah sesi paket, × komisi%.
+        #   nilai sesi = harga yang DIBAYAR member per sesi (member_pt_sessions.price_per_session,
+        #   diisi saat aktivasi transaksi), × komisi%.
+        #   Fallback paket lama tanpa price_per_session: harga paket saat ini ÷ jumlah sesi paket.
         #   Fallback bila harga paket tidak diketahui: rate_per_session × komisi%.
         #   Cancelled & booking lewat yang belum diupdate (masih 'booked') TIDAK dihitung.
         cursor.execute(
@@ -424,7 +426,7 @@ def get_trainer_statistics(
         commission_pct = float(trainer_info["commission_percentage"] or 0)
         cursor.execute(
             """
-            SELECT pp.price, pp.session_count
+            SELECT mps.price_per_session, pp.price, pp.session_count
             FROM pt_bookings pb
             LEFT JOIN member_pt_sessions mps ON pb.member_pt_session_id = mps.id
             LEFT JOIN pt_packages pp ON mps.pt_package_id = pp.id
@@ -438,6 +440,9 @@ def get_trainer_statistics(
         gross_value = 0.0
         fallback_sessions = 0
         for row in commission_rows:
+            if row["price_per_session"] is not None:
+                gross_value += float(row["price_per_session"])
+                continue
             price = float(row["price"] or 0)
             count = int(row["session_count"] or 0)
             if price > 0 and count > 0:

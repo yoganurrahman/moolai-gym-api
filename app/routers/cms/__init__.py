@@ -1,11 +1,15 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
-router = APIRouter(prefix="/api/cms")
+from app.middleware import require_cms_access
+
+# Guard global: seluruh /api/cms/* hanya untuk role CMS (member & trainer
+# ditolak 403 CMS_ACCESS_DENIED). Semua endpoint CMS memang butuh token.
+router = APIRouter(prefix="/api/cms", dependencies=[Depends(require_cms_access)])
 
 from . import (
     users, roles, permissions, packages, products,
     memberships, checkins, classes, trainers, pt,
-    transactions, subscriptions, reports, branches, settings, promos
+    transactions, subscriptions, reports, branches, settings, promos, face
 )
 
 router.include_router(branches.router)
@@ -24,3 +28,4 @@ router.include_router(subscriptions.router)
 router.include_router(reports.router)
 router.include_router(settings.router)
 router.include_router(promos.router)
+router.include_router(face.router)

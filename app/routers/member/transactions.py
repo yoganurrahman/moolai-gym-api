@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query, File, Form
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
+from app.utils.image_convert import WEBP_EXT, ImageConvertError, convert_to_webp, validate_upload_type
 from app.middleware import verify_bearer_token, require_branch_id
 # Mesin harga bersama (single source of truth) — sama persis dengan checkout CMS
 from app.routers.cms.transactions import (
@@ -269,12 +270,13 @@ def submit_payment(
         payment_proof_path = None
 
         if file:
-            # Validate file type
-            allowed_types = ["image/jpeg", "image/png", "image/webp"]
-            if file.content_type not in allowed_types:
+            # Validate file type (semua dikonversi ke WebP)
+            try:
+                validate_upload_type(file.content_type, file.filename)
+            except ImageConvertError as e:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "INVALID_FILE_TYPE", "message": "Format file harus JPG, PNG, atau WebP"},
+                    detail={"error_code": e.error_code, "message": e.message},
                 )
 
             file_content = file.file.read()
@@ -291,13 +293,20 @@ def submit_payment(
             proof_dir = os.path.join(upload_dir, "payment_proof")
             os.makedirs(proof_dir, exist_ok=True)
 
-            ext_map = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
-            ext = ext_map.get(file.content_type, ".jpg")
-            unique_name = f"{uuid.uuid4().hex}{ext}"
+            # Konversi ke WebP agar ringan
+            try:
+                webp_content, _, _ = convert_to_webp(file_content)
+            except ImageConvertError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": e.error_code, "message": e.message},
+                )
+
+            unique_name = f"{uuid.uuid4().hex}{WEBP_EXT}"
             file_path = os.path.join(proof_dir, unique_name)
 
             with open(file_path, "wb") as f:
-                f.write(file_content)
+                f.write(webp_content)
 
             payment_proof_path = f"uploads/images/payment_proof/{unique_name}"
 
@@ -350,7 +359,8 @@ def get_active_promos_for_member(
         cursor.execute(
             """
             SELECT id, name, description, promo_type, discount_value, min_purchase, max_discount,
-                   applicable_to, applicable_items, start_date, end_date, usage_limit, usage_count, per_user_limit
+                   applicable_to, applicable_items, start_date, end_date, usage_limit, usage_count, per_user_limit,
+                   new_member_only, is_stackable
             FROM promos
             WHERE is_active = 1 AND start_date <= NOW() AND end_date >= NOW()
             AND (usage_limit IS NULL OR usage_count < usage_limit)
@@ -365,6 +375,8 @@ def get_active_promos_for_member(
             for key in ["discount_value", "min_purchase", "max_discount"]:
                 if p.get(key) is not None:
                     p[key] = float(p[key])
+            p["is_stackable"] = bool(p.get("is_stackable", 1))
+            p["new_member_only"] = bool(p.get("new_member_only"))
             if p.get("applicable_items"):
                 try:
                     p["applicable_items"] = json.loads(p["applicable_items"]) if isinstance(p["applicable_items"], str) else p["applicable_items"]
@@ -396,7 +408,8 @@ def get_active_vouchers_for_member(
         cursor.execute(
             """
             SELECT id, code, voucher_type, discount_value, min_purchase, max_discount,
-                   applicable_to, applicable_items, start_date, end_date, usage_limit, usage_count, is_single_use
+                   applicable_to, applicable_items, start_date, end_date, usage_limit, usage_count, is_single_use,
+                   is_stackable
             FROM vouchers
             WHERE is_active = 1 AND start_date <= NOW() AND end_date >= NOW()
             AND (usage_limit IS NULL OR usage_count < usage_limit)

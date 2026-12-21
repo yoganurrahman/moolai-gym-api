@@ -2,38 +2,16 @@
 Member Products Router - Browse & purchase products
 """
 import logging
-import uuid
-from datetime import datetime
-from typing import Optional, List
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, status, Depends, Query
-from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token, require_branch_id, get_branch_id
+from app.middleware import verify_bearer_token, get_branch_id
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/products", tags=["Member - Products"])
-
-
-# ============== Request Models ==============
-
-class CartItem(BaseModel):
-    product_id: int
-    quantity: int = Field(..., ge=1)
-
-
-class PurchaseProductsRequest(BaseModel):
-    items: List[CartItem] = Field(..., min_length=1)
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet)$")
-
-
-# ============== Helper Functions ==============
-
-def generate_transaction_code():
-    """Generate unique transaction code"""
-    return f"TRX-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
 
 
 # ============== Endpoints ==============
@@ -291,218 +269,19 @@ def get_product_detail(
         conn.close()
 
 
-@router.post("/purchase")
-def purchase_products(
-    request: PurchaseProductsRequest,
-    auth: dict = Depends(verify_bearer_token),
-    branch_id: int = Depends(require_branch_id),
-):
-    """Purchase products from the shop"""
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+@router.post("/purchase", deprecated=True)
+def purchase_products(auth: dict = Depends(verify_bearer_token)):
+    """Legacy endpoint (dihapus): dulu langsung membuat transaksi `paid` dan
+    memotong stok tanpa verifikasi pembayaran maupun penguncian stok.
 
-    try:
-        # 1. Validate all products and check stock
-        product_ids = [item.product_id for item in request.items]
-        placeholders = ",".join(["%s"] * len(product_ids))
-        cursor.execute(
-            f"SELECT * FROM products WHERE id IN ({placeholders}) AND is_active = 1",
-            product_ids,
-        )
-        products_db = {p["id"]: p for p in cursor.fetchall()}
-
-        # Check all products exist
-        for item in request.items:
-            if item.product_id not in products_db:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail={
-                        "error_code": "PRODUCT_NOT_FOUND",
-                        "message": f"Produk dengan id {item.product_id} tidak ditemukan",
-                    },
-                )
-
-        # Check branch stock for non-rental products
-        non_rental_ids = [
-            item.product_id
-            for item in request.items
-            if not products_db[item.product_id]["is_rental"]
-        ]
-        branch_stocks = {}
-        if non_rental_ids:
-            placeholders2 = ",".join(["%s"] * len(non_rental_ids))
-            cursor.execute(
-                f"""
-                SELECT product_id, stock FROM branch_product_stock
-                WHERE branch_id = %s AND product_id IN ({placeholders2})
-                """,
-                [branch_id] + non_rental_ids,
-            )
-            branch_stocks = {row["product_id"]: row["stock"] for row in cursor.fetchall()}
-
-        # Validate stock availability
-        for item in request.items:
-            product = products_db[item.product_id]
-            if product["is_rental"]:
-                continue
-            available = branch_stocks.get(item.product_id, 0)
-            if available < item.quantity:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "INSUFFICIENT_STOCK",
-                        "message": f"Stok {product['name']} tidak mencukupi (tersedia: {available})",
-                    },
-                )
-
-        # 2. Get tax settings
-        cursor.execute(
-            "SELECT `key`, `value` FROM settings WHERE `key` IN ('tax_enabled', 'tax_percentage')"
-        )
-        settings = {row["key"]: row["value"] for row in cursor.fetchall()}
-        tax_enabled = settings.get("tax_enabled", "false") == "true"
-        tax_percentage = float(settings.get("tax_percentage", "0"))
-
-        # 3. Calculate pricing
-        subtotal = 0.0
-        item_details = []
-        for item in request.items:
-            product = products_db[item.product_id]
-            unit_price = float(product["price"])
-            item_subtotal = unit_price * item.quantity
-            subtotal += item_subtotal
-            item_details.append({
-                "product": product,
-                "quantity": item.quantity,
-                "unit_price": unit_price,
-                "subtotal": item_subtotal,
-            })
-
-        tax_amount = subtotal * (tax_percentage / 100) if tax_enabled else 0
-        grand_total = subtotal + tax_amount
-
-        # 4. Create transaction
-        transaction_code = generate_transaction_code()
-        cursor.execute(
-            """
-            INSERT INTO transactions
-            (transaction_code, user_id, branch_id, subtotal, subtotal_after_discount,
-             tax_percentage, tax_amount, grand_total, payment_method, payment_status,
-             paid_amount, paid_at, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                transaction_code,
-                auth["user_id"],
-                branch_id,
-                subtotal,
-                subtotal,
-                tax_percentage if tax_enabled else 0,
-                tax_amount,
-                grand_total,
-                request.payment_method,
-                "paid",
-                grand_total,
-                datetime.now(),
-                datetime.now(),
-            ),
-        )
-        transaction_id = cursor.lastrowid
-
-        # 5. Create transaction items and update stock
-        response_items = []
-        for detail in item_details:
-            product = detail["product"]
-            item_type = "rental" if product["is_rental"] else "product"
-
-            cursor.execute(
-                """
-                INSERT INTO transaction_items
-                (transaction_id, item_type, item_id, item_name, quantity,
-                 unit_price, subtotal, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    transaction_id,
-                    item_type,
-                    product["id"],
-                    product["name"],
-                    detail["quantity"],
-                    detail["unit_price"],
-                    detail["subtotal"],
-                    datetime.now(),
-                ),
-            )
-
-            # Reduce branch stock for non-rental products
-            if not product["is_rental"]:
-                old_stock = branch_stocks.get(product["id"], 0)
-                new_stock = old_stock - detail["quantity"]
-
-                cursor.execute(
-                    """
-                    UPDATE branch_product_stock
-                    SET stock = %s, updated_at = %s
-                    WHERE branch_id = %s AND product_id = %s
-                    """,
-                    (new_stock, datetime.now(), branch_id, product["id"]),
-                )
-
-                # Log stock change
-                cursor.execute(
-                    """
-                    INSERT INTO product_stock_logs
-                    (branch_id, product_id, type, quantity, stock_before, stock_after,
-                     reference_type, reference_id, notes, created_by, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        branch_id,
-                        product["id"],
-                        "out",
-                        detail["quantity"],
-                        old_stock,
-                        new_stock,
-                        "purchase",
-                        transaction_id,
-                        f"Pembelian oleh member",
-                        auth["user_id"],
-                        datetime.now(),
-                    ),
-                )
-
-            response_items.append({
-                "product_name": product["name"],
-                "quantity": detail["quantity"],
-                "unit_price": detail["unit_price"],
-                "subtotal": detail["subtotal"],
-            })
-
-        conn.commit()
-
-        return {
-            "success": True,
-            "message": "Pembelian berhasil",
-            "data": {
-                "transaction_id": transaction_id,
-                "transaction_code": transaction_code,
-                "items": response_items,
-                "subtotal": subtotal,
-                "tax_amount": tax_amount,
-                "grand_total": grand_total,
-                "payment_method": request.payment_method,
-            },
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"Error purchasing products: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "PURCHASE_FAILED", "message": str(e)},
-        )
-    finally:
-        cursor.close()
-        conn.close()
+    Pembelian produk sekarang WAJIB lewat checkout Shop
+    (POST /api/member/transactions/checkout) — stok dipotong saat pembayaran disetujui.
+    """
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "error_code": "ENDPOINT_DEPRECATED",
+            "message": "Pembelian produk harus melalui checkout Shop (POST /api/member/transactions/checkout)",
+            "redirect": "/api/member/transactions/checkout",
+        },
+    )

@@ -4,8 +4,11 @@ Nightly housekeeping jobs (semua idempotent, mengembalikan dict jumlah perubahan
   - job_auto_no_show              : booking kelas/PT yang masih 'booked' setelah jam selesai -> 'no_show' (tanpa refund)
   - job_expire_class_passes       : class pass expired / completed
   - job_expire_pt_packages        : paket PT expired / completed
-  - job_expire_pending_transactions: transaksi member 'pending' > 48 jam tanpa bukti bayar -> 'failed'
+  - job_expire_pending_transactions: transaksi 'pending' (member & POS non-tunai) > 48 jam tanpa bukti bayar -> 'failed'
   - job_resume_paused_subscriptions: subscription 'paused' dengan paused_until <= hari ini -> 'active'
+  - job_expire_class_waitlist     : waitlist kelas 'waiting' yang kelasnya sudah mulai -> 'expired'
+  - job_auto_attend               : (tiap 5 menit) booking hari ini yang jendela kehadirannya terbuka
+                                    -> 'attended' bila member sudah datang (arrived_at) atau sedang di gym
 
 Jalankan manual: ./venv/bin/python -m app.tasks.run <job|all>
 """
@@ -67,6 +70,8 @@ def job_auto_no_show() -> dict:
     """
     Booking yang masih 'booked' setelah jam selesai -> 'no_show'.
     Kredit/sesi TIDAK dikembalikan (sudah dipotong saat booking).
+    Hanya status 'booked' yang tersisa setelah jam selesai: booking yang member-nya sudah
+    datang / di gym sudah ditandai 'attended' oleh job_auto_attend (tiap 5 menit).
     """
     def _do(cursor, conn):
         now = datetime.now()
@@ -181,9 +186,10 @@ def _transaction_columns(cursor) -> set:
 
 def job_expire_pending_transactions() -> dict:
     """
-    Transaksi yang dibuat member sendiri (staff_id NULL, user_id ada — termasuk tagihan
-    auto-renew) dengan status 'pending' lebih dari 48 jam dan BELUM submit pembayaran
-    -> payment_status 'failed'.
+    Transaksi 'pending' lebih dari 48 jam dan BELUM submit pembayaran -> payment_status 'failed':
+      - dibuat member sendiri (staff_id NULL, user_id ada — termasuk tagihan auto-renew)
+      - dibuat staff di POS (staff_id ada; non-tunai yang tidak pernah di-approve —
+        POS tunai langsung 'paid' sehingga tidak pernah pending).
 
     Mengikuti STATUS CONTRACT domain A (sql/migrations/20261219_a_transactions.sql):
       failure_type='expired', failure_reason='Kedaluwarsa: tidak dibayar dalam 48 jam',
@@ -191,9 +197,9 @@ def job_expire_pending_transactions() -> dict:
     Jika kolom-kolom itu belum ada (migrasi A belum dijalankan) -> fallback:
       notes += 'Kedaluwarsa otomatis (48 jam)', "belum submit" = updated_at IS NULL.
 
-    Promo/voucher: tidak ada yang perlu dilepas — kuota "reservasi" adalah transaksi
-    pending itu sendiri dan berhenti dihitung begitu status keluar dari 'pending';
-    discount_usages/usage_count baru dicatat saat approve.
+    Promo/voucher & stok: tidak ada yang perlu dilepas — "reservasi" kuota promo/voucher
+    dan stok produk adalah transaksi pending itu sendiri dan berhenti dihitung begitu
+    status keluar dari 'pending'; discount_usages/usage_count & potong stok baru saat approve.
     """
     def _do(cursor, conn):
         cols = _transaction_columns(cursor)
@@ -206,8 +212,7 @@ def job_expire_pending_transactions() -> dict:
             f"""
             SELECT id FROM transactions
             WHERE payment_status = 'pending'
-              AND staff_id IS NULL
-              AND user_id IS NOT NULL
+              AND (staff_id IS NOT NULL OR user_id IS NOT NULL)
               AND created_at < %s
               AND (payment_proof IS NULL OR payment_proof = '')
               {submitted_guard}
@@ -268,3 +273,96 @@ def job_resume_paused_subscriptions() -> dict:
         )
         return {"resumed": cursor.rowcount}
     return _run("job_resume_paused_subscriptions", _do)
+
+
+# ─────────────────────────────────────────────
+# CLASS WAITLIST EXPIRY
+# ─────────────────────────────────────────────
+def job_expire_class_waitlist() -> dict:
+    """Entri waitlist kelas yang masih 'waiting' padahal kelas sudah dimulai -> 'expired'.
+    (Juga dilakukan lazy saat member membuka waitlist-nya.)"""
+    def _do(cursor, conn):
+        cursor.execute(
+            """
+            UPDATE class_waitlist w
+            JOIN class_schedules cs ON cs.id = w.schedule_id
+            SET w.status = 'expired', w.status_note = 'Kelas sudah dimulai', w.updated_at = %s
+            WHERE w.status = 'waiting'
+              AND TIMESTAMP(w.class_date, cs.start_time) <= %s
+            """,
+            (datetime.now(), datetime.now()),
+        )
+        return {"waitlist_expired": cursor.rowcount}
+    return _run("job_expire_class_waitlist", _do)
+
+
+
+# ─────────────────────────────────────────────
+# AUTO ATTEND (tiap 5 menit)
+# ─────────────────────────────────────────────
+def job_auto_attend() -> dict:
+    """
+    Booking kelas/PT hari ini yang masih 'booked' dan jendela kehadirannya terbuka
+    (jam mulai - *_checkin_before_minutes s/d jam selesai) -> 'attended' BILA:
+      - member sudah tercatat datang (arrived_at, dari QR gym / kiosk / CCTV entrance), atau
+      - member sedang check-in gym (terbuka) di cabang booking tersebut.
+    Booking yang sudah datang (arrived_at) tapi terlewat (scheduler mati) tetap ditandai hadir
+    selama masih hari yang sama. Memakai checkin_service.attend_booking (jalur yang sama
+    dengan QR & wajah: baris member_checkins class_only/pt, status paket PT), method 'auto'.
+    Idempotent: hanya menyentuh status 'booked'; commit per booking.
+    """
+    from fastapi import HTTPException
+    from app.services import checkin_service
+
+    def _do(cursor, conn):
+        now = datetime.now()
+        today = now.date()
+        win = checkin_service.get_window_settings(cursor)
+        # Kandidat murah: hanya booking hari ini yang 'booked' dan (sudah datang ATAU sedang di gym)
+        cursor.execute(
+            """
+            SELECT 'class' AS kind, cb.id, cb.user_id, COALESCE(cb.branch_id, cs.branch_id) AS branch_id,
+                   cs.start_time, cs.end_time, cb.arrived_at
+            FROM class_bookings cb
+            JOIN class_schedules cs ON cs.id = cb.schedule_id
+            WHERE cb.class_date = %s AND cb.status = 'booked'
+              AND (cb.arrived_at IS NOT NULL OR EXISTS (
+                  SELECT 1 FROM member_checkins mc
+                  WHERE mc.user_id = cb.user_id AND mc.branch_id = COALESCE(cb.branch_id, cs.branch_id)
+                    AND mc.checkin_type = 'gym' AND mc.checkout_time IS NULL))
+            UNION ALL
+            SELECT 'pt' AS kind, pb.id, pb.user_id, pb.branch_id, pb.start_time, pb.end_time, pb.arrived_at
+            FROM pt_bookings pb
+            WHERE pb.booking_date = %s AND pb.status = 'booked'
+              AND (pb.arrived_at IS NOT NULL OR EXISTS (
+                  SELECT 1 FROM member_checkins mc
+                  WHERE mc.user_id = pb.user_id AND mc.branch_id = pb.branch_id
+                    AND mc.checkin_type = 'gym' AND mc.checkout_time IS NULL))
+            """,
+            (today, today),
+        )
+        candidates = cursor.fetchall()
+        conn.commit()
+        result = {"class_attended": 0, "pt_attended": 0, "skipped": 0}
+        for c in candidates:
+            start_dt = checkin_service.session_start(today, c["start_time"])
+            end_dt = checkin_service.session_start(today, c["end_time"])
+            before = win[c["kind"]]["before"]
+            open_now = checkin_service.attendance_window_open(start_dt, end_dt, before, now, all_day_when_zero=False)
+            # Sudah datang tapi terlewat (mis. scheduler mati saat kelas) → tetap hadir hari itu
+            late_arrived = c["arrived_at"] is not None and now > end_dt
+            if not (open_now or late_arrived):
+                continue
+            try:
+                checkin_service.lock_user(cursor, c["user_id"])
+                checkin_service.attend_booking(
+                    cursor, c["kind"], c["id"], c["user_id"], scanner_branch_id=c["branch_id"],
+                    actor_user_id=None, method="auto", via="otomatis (sistem)",
+                )
+                conn.commit()
+                result["class_attended" if c["kind"] == "class" else "pt_attended"] += 1
+            except HTTPException:
+                conn.rollback()
+                result["skipped"] += 1
+        return result
+    return _run("job_auto_attend", _do)

@@ -662,18 +662,29 @@ def get_stock_logs(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     auth: dict = Depends(verify_bearer_token),
+    branch_id: Optional[int] = Depends(get_branch_id),
 ):
-    """Get stock logs for a product"""
+    """Get stock logs for a product.
+
+    Filter cabang dari X-Branch-Id / ?branch_id=. Staff/role terbatas otomatis
+    dibatasi ke cabangnya (get_branch_id), admin tanpa header = semua cabang.
+    """
     check_permission(auth, "product.view")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
+        branch_sql = ""
+        branch_params = []
+        if branch_id:
+            branch_sql = " AND psl.branch_id = %s"
+            branch_params = [branch_id]
+
         # Count total
         cursor.execute(
-            "SELECT COUNT(*) as total FROM product_stock_logs WHERE product_id = %s",
-            (product_id,),
+            "SELECT COUNT(*) as total FROM product_stock_logs psl WHERE psl.product_id = %s" + branch_sql,
+            [product_id] + branch_params,
         )
         total = cursor.fetchone()["total"]
 
@@ -685,11 +696,11 @@ def get_stock_logs(
             FROM product_stock_logs psl
             LEFT JOIN users u ON psl.created_by = u.id
             LEFT JOIN branches b ON psl.branch_id = b.id
-            WHERE psl.product_id = %s
+            WHERE psl.product_id = %s""" + branch_sql + """
             ORDER BY psl.created_at DESC
             LIMIT %s OFFSET %s
             """,
-            (product_id, limit, offset),
+            [product_id] + branch_params + [limit, offset],
         )
         logs = cursor.fetchall()
 

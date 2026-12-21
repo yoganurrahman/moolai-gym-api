@@ -6,13 +6,32 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db import get_db_connection
+from app.services.profile_fields import (
+    PROFILE_SELECT,
+    OptionalProfileFields,
+    apply_optional_profile_fields,
+    format_profile_fields,
+)
 from app.middleware import verify_bearer_token, require_permission
 from app.utils.helpers import hash_password
-from app.utils.access import ensure_can_assign_role, ensure_can_manage_user
+from app.utils.access import (
+    ensure_branch_in_scope,
+    ensure_can_assign_role,
+    ensure_can_manage_user,
+    get_caller_branch_scope,
+    is_superadmin,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/users", tags=["CMS - Users"])
+
+
+def _forbid_self(error_code: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error_code": error_code, "message": message},
+    )
 
 
 # ============== Request Models ==============
@@ -28,7 +47,7 @@ class UserCreateRequest(BaseModel):
     is_active: bool = True
 
 
-class UserUpdateRequest(BaseModel):
+class UserUpdateRequest(OptionalProfileFields):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     email: Optional[EmailStr] = None
     phone: Optional[str] = Field(None, max_length=20)
@@ -177,9 +196,9 @@ def get_user(
 
     try:
         cursor.execute(
-            """
+            f"""
             SELECT u.id, u.name, u.email, u.phone, u.is_active, u.default_branch_id,
-                   u.created_at, u.updated_at,
+                   u.created_at, u.updated_at, {PROFILE_SELECT},
                    r.id as role_id, r.name as role_name,
                    b.name as default_branch_name, b.code as default_branch_code
             FROM users u
@@ -199,6 +218,7 @@ def get_user(
 
         # Format data
         user["is_active"] = bool(user["is_active"])
+        format_profile_fields(user)
         if user["created_at"]:
             user["created_at"] = user["created_at"].isoformat()
         if user["updated_at"]:
@@ -256,11 +276,20 @@ def create_user(
         # Check role exists and caller may assign it (no privilege escalation)
         ensure_can_assign_role(cursor, auth, request.role_id)
 
+        # Pemanggil yang dibatasi cabang: user baru wajib di cabangnya sendiri
+        # (tanpa default_branch_id -> otomatis cabang default pemanggil)
+        default_branch_id = request.default_branch_id
+        if not is_superadmin(auth):
+            scope = get_caller_branch_scope(cursor, auth)
+            if scope["restricted"] and default_branch_id is None:
+                default_branch_id = scope["default"]
+            ensure_branch_in_scope(cursor, auth, default_branch_id)
+
         # Validate default_branch_id if provided
-        if request.default_branch_id is not None:
+        if default_branch_id is not None:
             cursor.execute(
                 "SELECT id FROM branches WHERE id = %s AND is_active = 1",
-                (request.default_branch_id,),
+                (default_branch_id,),
             )
             if not cursor.fetchone():
                 raise HTTPException(
@@ -288,7 +317,7 @@ def create_user(
                 hashed_pin,
                 1 if hashed_pin else 0,
                 request.role_id,
-                request.default_branch_id,
+                default_branch_id,
                 1 if request.is_active else 0,
                 1,
                 datetime.now(),
@@ -363,19 +392,30 @@ def update_user(
             update_fields.append("phone = %s")
             params.append(request.phone)
 
+        apply_optional_profile_fields(request, update_fields, params)
+
         role_changed = request.role_id is not None and request.role_id != user["role_id"]
         if role_changed:
             if is_self:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"error_code": "CANNOT_CHANGE_OWN_ROLE", "message": "Tidak dapat mengubah role akun sendiri"},
-                )
+                raise _forbid_self("CANNOT_CHANGE_OWN_ROLE", "Tidak dapat mengubah role akun sendiri")
             # Check role exists and caller may assign it (no privilege escalation)
             ensure_can_assign_role(cursor, auth, request.role_id)
             update_fields.append("role_id = %s")
             params.append(request.role_id)
 
-        if request.default_branch_id is not None:
+        branch_changed = (
+            request.default_branch_id is not None
+            and request.default_branch_id != user["default_branch_id"]
+        )
+        if branch_changed:
+            if is_self:
+                # Cabang default sendiri diatur lewat PUT /auth/me/default-branch
+                raise _forbid_self(
+                    "CANNOT_CHANGE_OWN_BRANCH",
+                    "Tidak dapat mengubah cabang default akun sendiri dari sini. Gunakan menu profil.",
+                )
+            # Pemanggil yang dibatasi cabang tidak boleh memindah user ke cabang lain
+            ensure_branch_in_scope(cursor, auth, request.default_branch_id)
             # Validate branch
             cursor.execute(
                 "SELECT id FROM branches WHERE id = %s AND is_active = 1",
@@ -389,16 +429,19 @@ def update_user(
             update_fields.append("default_branch_id = %s")
             params.append(request.default_branch_id)
 
-        if request.is_active is not None:
-            if is_self and not request.is_active:
+        if request.is_active is not None and bool(request.is_active) != bool(user["is_active"]):
+            if is_self:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "CANNOT_DEACTIVATE_SELF", "message": "Tidak dapat menonaktifkan akun sendiri"},
+                    detail={"error_code": "CANNOT_DEACTIVATE_SELF", "message": "Tidak dapat mengubah status aktif akun sendiri"},
                 )
             update_fields.append("is_active = %s")
             params.append(1 if request.is_active else 0)
+            deactivated = not request.is_active
+        else:
+            deactivated = False
 
-        if role_changed or request.is_active is False:
+        if role_changed or deactivated:
             # Force re-login so the new role/status applies to every session
             update_fields.append("token_version = token_version + 1")
 
@@ -447,6 +490,12 @@ def reset_user_password(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        if user_id == auth["user_id"]:
+            raise _forbid_self(
+                "CANNOT_RESET_OWN_PASSWORD",
+                "Tidak dapat mereset password sendiri dari sini. Gunakan fitur Ganti Password.",
+            )
+
         # Check if user exists and caller may manage this user
         ensure_can_manage_user(cursor, auth, user_id)
 
@@ -497,6 +546,12 @@ def reset_user_pin(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        if user_id == auth["user_id"]:
+            raise _forbid_self(
+                "CANNOT_RESET_OWN_PIN",
+                "Tidak dapat mereset PIN sendiri dari sini. Gunakan fitur Ganti PIN.",
+            )
+
         # Check if user exists and caller may manage this user
         ensure_can_manage_user(cursor, auth, user_id)
 

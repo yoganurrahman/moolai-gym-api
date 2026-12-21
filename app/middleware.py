@@ -31,7 +31,7 @@ def get_user_permissions(user_id: int) -> List[str]:
         user_id: The user ID
 
     Returns:
-        List of permission names for the user.
+        List of permission names for the user (kosong bila role-nya nonaktif).
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -43,6 +43,7 @@ def get_user_permissions(user_id: int) -> List[str]:
             FROM role_permissions rp
             JOIN permissions p ON rp.permission_id = p.id
             JOIN users u ON u.role_id = rp.role_id
+            JOIN roles r ON r.id = u.role_id AND r.is_active = 1
             WHERE u.id = %s
             """,
             (user_id,),
@@ -102,7 +103,8 @@ def verify_bearer_token(
         try:
             cursor.execute(
                 """
-                SELECT u.token_version, u.is_active, r.name as role_name
+                SELECT u.token_version, u.is_active, r.name as role_name,
+                       r.is_active AS role_is_active
                 FROM users u
                 LEFT JOIN roles r ON u.role_id = r.id
                 WHERE u.id = %s
@@ -126,6 +128,16 @@ def verify_bearer_token(
                     detail={
                         "error_code": "USER_INACTIVE",
                         "message": "Akun Anda tidak aktif. Hubungi administrator.",
+                    },
+                )
+
+            # Role nonaktif = akses dicabut (login juga ditolak)
+            if user["role_is_active"] is not None and not user["role_is_active"]:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={
+                        "error_code": "ROLE_INACTIVE",
+                        "message": "Role akun Anda sedang nonaktif. Hubungi administrator.",
                     },
                 )
 
@@ -476,6 +488,40 @@ def check_permission(auth: dict, permission_name: str) -> None:
         detail={
             "error_code": "PERMISSION_DENIED",
             "message": f"Anda tidak memiliki akses untuk operasi ini",
+        },
+    )
+
+
+def require_superadmin(auth: dict = Depends(verify_bearer_token)) -> None:
+    """Dependency: hanya superadmin yang boleh melanjutkan."""
+    if (auth.get("role_name") or "").lower() == "superadmin":
+        return None
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error_code": "SUPERADMIN_ONLY",
+            "message": "Hanya superadmin yang dapat melakukan operasi ini",
+        },
+    )
+
+
+def require_cms_access(auth: dict = Depends(verify_bearer_token)) -> None:
+    """
+    Guard global untuk seluruh /api/cms/*: hanya role CMS (superadmin, admin,
+    staff, atau role custom yang punya permission CMS). Member & trainer
+    ditolak walaupun punya permission tertentu.
+    Memakai verify_bearer_token yang sama dengan endpoint (di-cache FastAPI per
+    request, jadi token hanya diverifikasi sekali).
+    """
+    from app.utils.access import get_app_area
+
+    if get_app_area(auth.get("role_name"), auth.get("permission") or []) == "cms":
+        return None
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error_code": "CMS_ACCESS_DENIED",
+            "message": "Akun Anda tidak memiliki akses ke CMS",
         },
     )
 

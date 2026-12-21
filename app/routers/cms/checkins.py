@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission, get_branch_id, require_branch_id
 from app.services import checkin_service
+from app.utils.branch_scope import ensure_branch_access
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +341,9 @@ def force_checkout(checkin_id: int, auth: dict = Depends(verify_bearer_token)):
                 detail={"error_code": "CHECKIN_NOT_FOUND", "message": "Check-in tidak ditemukan"},
             )
 
+        # Staff/role terbatas hanya boleh checkout member di cabangnya sendiri
+        ensure_branch_access(cursor, auth, checkin["branch_id"])
+
         if checkin["checkout_time"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -482,6 +486,52 @@ def scan_qr_checkin(
                 },
             }
 
+        # ── Datang untuk kelas/PT: jendela kehadiran terbuka → tandai hadir; jendela
+        #    kedatangan (jam mulai - *_cancel_hours) → arrived_at. Check-in gym (bila punya
+        #    membership) tidak memotong visit; tanpa membership → cukup dicatat, tidak error.
+        attended = checkin_service.attend_open_booking(
+            cursor, member_user_id, branch_id, actor_user_id=auth["user_id"], method="qr_code", via="QR gym",
+        )
+        arrival = None if attended else checkin_service.record_class_arrival(cursor, member_user_id, branch_id)
+        booking_ctx = attended or arrival
+        if booking_ctx:
+            gym = checkin_service.class_arrival_gym_checkin(
+                cursor, member_user_id, branch_id, auth["user_id"], method="qr_code", subject="member",
+            )
+            conn.commit()
+            response_data = {
+                "action": "attendance" if attended else "class_arrival",
+                "checkin_type": "class_only" if booking_ctx["kind"] == "class" else "pt",
+                "booking_kind": booking_ctx["kind"],
+                "booking_id": booking_ctx["id"],
+                "booking_label": booking_ctx["label"],
+                "member_name": member_name,
+                "member_email": token_row["member_email"],
+                "gym_checked_in": gym is not None,
+                "visit_deducted": False,
+            }
+            if attended:
+                response_data["attendance_checkin_id"] = attended["checkin_id"]
+            else:
+                response_data["arrived_at"] = booking_ctx["arrived_at"].isoformat()
+            if gym:
+                response_data["checkin_id"] = gym["checkin_id"]
+                response_data["package_name"] = gym["membership"]["package_name"]
+                if gym["visit_remaining"] is not None:
+                    response_data["visit_remaining"] = gym["visit_remaining"]
+                    response_data["visit_note"] = gym["visit_note"]
+            if attended:
+                message = f"Kehadiran {booking_ctx['label']} untuk {member_name} berhasil dicatat"
+                if gym:
+                    message += " + check-in gym (visit tidak dipotong)" if gym["visit_remaining"] is not None \
+                        else " + check-in gym"
+            else:
+                message = checkin_service.arrival_message(member_name, booking_ctx)
+                if gym:
+                    message += " Check-in gym berhasil" + (
+                        " (visit tidak dipotong)." if gym["visit_remaining"] is not None else ".")
+            return {"success": True, "message": message, "data": response_data}
+
         result = checkin_service.perform_gym_checkin(
             cursor, member_user_id, branch_id, auth["user_id"], method="qr_code", subject="member",
         )
@@ -495,13 +545,18 @@ def scan_qr_checkin(
             "member_name": member_name,
             "member_email": token_row["member_email"],
             "package_name": membership["package_name"],
+            "visit_deducted": result["visit_deducted"],
         }
+        message = f"Check-in berhasil untuk {member_name}"
         if result["visit_remaining"] is not None:
             response_data["visit_remaining"] = result["visit_remaining"]
+            response_data["visit_note"] = result["visit_note"]
+            if not result["visit_deducted"]:
+                message += f" — {result['visit_note']}"
 
         return {
             "success": True,
-            "message": f"Check-in berhasil untuk {member_name}",
+            "message": message,
             "data": response_data,
         }
 

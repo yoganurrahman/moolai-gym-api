@@ -54,7 +54,8 @@ def get_trainers(
     auth: dict = Depends(verify_bearer_token),
     branch_id: Optional[int] = Depends(get_branch_id),
 ):
-    """Get all trainers"""
+    """Get all trainers. Requires: trainer.view (staff punya, dipakai POS)"""
+    check_permission(auth, "trainer.view")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -116,7 +117,8 @@ def get_trainers(
 
 @router.get("/{trainer_id}")
 def get_trainer(trainer_id: int, auth: dict = Depends(verify_bearer_token)):
-    """Get trainer detail"""
+    """Get trainer detail. Requires: trainer.view"""
+    check_permission(auth, "trainer.view")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 

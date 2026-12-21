@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel
 
+from app.services.profile_fields import format_profile_fields
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, get_branch_id
 from app.services.pt_service import resolve_pt_booking
@@ -350,6 +351,9 @@ def get_my_clients(
             f"""
             SELECT u.id as user_id, u.name as member_name, u.email as member_email,
                    u.phone as member_phone,
+                   -- Data keamanan latihan (opsional, diisi member)
+                   u.date_of_birth, u.gender, u.emergency_contact_name,
+                   u.emergency_contact_phone, u.health_notes,
                    SUM(mps.total_sessions) as total_sessions,
                    SUM(mps.used_sessions) as used_sessions,
                    SUM(CASE WHEN mps.status = 'active' AND mps.expire_date >= CURDATE()
@@ -360,7 +364,8 @@ def get_my_clients(
             FROM member_pt_sessions mps
             JOIN users u ON mps.user_id = u.id
             {where_sql}
-            GROUP BY u.id, u.name, u.email, u.phone
+            GROUP BY u.id, u.name, u.email, u.phone, u.date_of_birth, u.gender,
+                     u.emergency_contact_name, u.emergency_contact_phone, u.health_notes
             ORDER BY active_packages DESC, remaining_sessions DESC
             """,
             params,
@@ -403,6 +408,7 @@ def get_my_clients(
             m["remaining_sessions"] = int(m["remaining_sessions"] or 0)
             m["active_packages"] = int(m["active_packages"] or 0)
             m["sessions"] = sessions_by_user.get(m["user_id"], [])
+            format_profile_fields(m)
 
         return {
             "success": True,

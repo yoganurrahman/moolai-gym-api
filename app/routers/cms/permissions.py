@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token, require_permission
+from app.middleware import verify_bearer_token, require_permission, require_superadmin
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,8 @@ class PermissionCreateRequest(BaseModel):
 
 
 class PermissionUpdateRequest(BaseModel):
+    # `name` immutable: tetap diterima agar klien lama tidak error, tapi harus
+    # sama dengan nama saat ini.
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = Field(None, max_length=255)
 
@@ -75,11 +77,11 @@ def list_permissions(
 def create_permission(
     request: PermissionCreateRequest,
     auth: dict = Depends(verify_bearer_token),
-    _: None = Depends(require_permission("permission.create")),
+    _: None = Depends(require_superadmin),
 ):
     """
     Create a new permission.
-    Requires: permission.create permission
+    Requires: superadmin (nama permission dipakai di kode, jadi hanya superadmin)
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -130,19 +132,20 @@ def update_permission(
     permission_id: int,
     request: PermissionUpdateRequest,
     auth: dict = Depends(verify_bearer_token),
-    _: None = Depends(require_permission("permission.update")),
+    _: None = Depends(require_superadmin),
 ):
     """
     Update a permission.
-    Requires: permission.update permission
+    Requires: superadmin (nama permission dipakai di kode, jadi hanya superadmin)
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
     try:
         # Check if permission exists
-        cursor.execute("SELECT id FROM permissions WHERE id = %s", (permission_id,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT id, name FROM permissions WHERE id = %s", (permission_id,))
+        existing = cursor.fetchone()
+        if not existing:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "PERMISSION_NOT_FOUND", "message": "Permission tidak ditemukan"},
@@ -152,19 +155,12 @@ def update_permission(
         update_fields = []
         params = []
 
-        if request.name is not None:
-            # Check if new name conflicts
-            cursor.execute(
-                "SELECT id FROM permissions WHERE name = %s AND id != %s",
-                (request.name, permission_id),
+        # Nama permission dipakai langsung di kode -> tidak boleh diubah
+        if request.name is not None and request.name != existing["name"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "PERMISSION_NAME_IMMUTABLE", "message": "Nama permission tidak dapat diubah, hanya deskripsi"},
             )
-            if cursor.fetchone():
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error_code": "PERMISSION_EXISTS", "message": "Nama permission sudah ada"},
-                )
-            update_fields.append("name = %s")
-            params.append(request.name)
 
         if request.description is not None:
             update_fields.append("description = %s")
@@ -204,11 +200,11 @@ def update_permission(
 def delete_permission(
     permission_id: int,
     auth: dict = Depends(verify_bearer_token),
-    _: None = Depends(require_permission("permission.delete")),
+    _: None = Depends(require_superadmin),
 ):
     """
     Delete a permission.
-    Requires: permission.delete permission
+    Requires: superadmin (nama permission dipakai di kode, jadi hanya superadmin)
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)

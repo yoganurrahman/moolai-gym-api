@@ -6,10 +6,13 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token, require_permission
+from app.middleware import verify_bearer_token, require_permission, require_any_permission
 from app.utils.access import (
+    BUILTIN_ROLES,
     SUPERADMIN_ROLE,
+    can_assign_role,
     ensure_permissions_subset,
+    get_app_area,
     get_permission_names_by_ids,
     get_role_permission_names,
     is_superadmin,
@@ -34,6 +37,10 @@ class RoleUpdateRequest(BaseModel):
     description: Optional[str] = Field(None, max_length=255)
     is_active: Optional[bool] = None
     permission_ids: Optional[List[int]] = None
+
+
+def _is_builtin(role_name: Optional[str]) -> bool:
+    return (role_name or "").lower() in BUILTIN_ROLES
 
 
 # ============== Endpoints ==============
@@ -89,6 +96,64 @@ def list_roles(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error_code": "LIST_ROLES_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.get("/assignable")
+def list_assignable_roles(
+    auth: dict = Depends(verify_bearer_token),
+    _: None = Depends(require_any_permission("user.create", "user.update")),
+):
+    """
+    Role yang boleh diberikan pemanggil ke user lain (untuk role picker).
+    Aturan sama dengan ensure_can_assign_role: role superadmin hanya oleh
+    superadmin, selain itu permission role harus subset (lebih rendah) dari
+    permission pemanggil. Role nonaktif tidak ditampilkan.
+    Requires: user.create atau user.update permission
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        cursor.execute(
+            "SELECT id, name, description FROM roles WHERE is_active = 1 ORDER BY id ASC"
+        )
+        roles = cursor.fetchall()
+        cursor.execute(
+            """
+            SELECT rp.role_id, p.name
+            FROM role_permissions rp
+            JOIN permissions p ON rp.permission_id = p.id
+            """
+        )
+        perms_by_role = {}
+        for row in cursor.fetchall():
+            perms_by_role.setdefault(row["role_id"], set()).add(row["name"])
+
+        data = []
+        for role in roles:
+            role_perms = perms_by_role.get(role["id"], set())
+            if not can_assign_role(auth, role["name"], role_perms):
+                continue
+            data.append({
+                "id": role["id"],
+                "name": role["name"],
+                "description": role["description"],
+                "app_area": get_app_area(role["name"], role_perms),
+            })
+
+        return {"success": True, "data": data}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error listing assignable roles: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "LIST_ASSIGNABLE_ROLES_FAILED", "message": str(e)},
         )
     finally:
         cursor.close()
@@ -274,7 +339,21 @@ def update_role(
         update_fields = []
         params = []
 
-        if request.name is not None:
+        # Role bawaan: tidak boleh diganti nama atau dinonaktifkan (kode
+        # bergantung pada nama-nama ini; menonaktifkan = semua user terkunci)
+        if _is_builtin(role["name"]):
+            if request.name is not None and request.name.strip() != role["name"]:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error_code": "CANNOT_RENAME_BUILTIN_ROLE", "message": "Nama role bawaan tidak dapat diubah"},
+                )
+            if request.is_active is False:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error_code": "CANNOT_DEACTIVATE_BUILTIN_ROLE", "message": "Role bawaan tidak dapat dinonaktifkan"},
+                )
+
+        if request.name is not None and request.name.strip() != role["name"]:
             if request.name.strip().lower() == SUPERADMIN_ROLE:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -374,6 +453,22 @@ def delete_role(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error_code": "CANNOT_DELETE_SUPERADMIN", "message": "Role superadmin tidak dapat dihapus"},
             )
+
+        # Role bawaan lain (admin/member/trainer/staff) juga tidak boleh dihapus
+        if _is_builtin(role["name"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error_code": "CANNOT_DELETE_BUILTIN_ROLE", "message": "Role bawaan tidak dapat dihapus"},
+            )
+
+        if not is_superadmin(auth):
+            if role_id == auth.get("role_id"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error_code": "CANNOT_DELETE_OWN_ROLE", "message": "Tidak dapat menghapus role Anda sendiri"},
+                )
+            # Tidak boleh menghapus role yang aksesnya melebihi pemanggil
+            ensure_permissions_subset(auth, get_role_permission_names(cursor, role_id))
 
         # Check if role is in use
         cursor.execute("SELECT COUNT(*) as count FROM users WHERE role_id = %s", (role_id,))

@@ -4,6 +4,7 @@ Hybrid transaction system for all item types
 """
 import json
 import logging
+import math
 import uuid
 from datetime import datetime, date, timedelta
 from typing import Optional, List
@@ -44,11 +45,16 @@ class CheckoutRequest(BaseModel):
     promo_ids: Optional[List[int]] = None
     voucher_codes: Optional[List[str]] = None
     notes: Optional[str] = None
+    # Wajib untuk payment_method == 'cash' (PIN kasir sendiri): transaksi tunai di
+    # kasir langsung lunas & item langsung aktif. Non-tunai tetap pending (approve).
+    pin: Optional[str] = None
 
 
 class RefundRequest(BaseModel):
     pin: str = Field(..., min_length=1)
     reason: str = Field(..., min_length=1, max_length=255)  # wajib, tidak boleh kosong (dicek juga setelah strip)
+    # Nominal yang dikembalikan. Kosong = penuh (paid_amount). Harus 0 < x <= paid_amount.
+    refund_amount: Optional[float] = None
 
 
 # ============== Helper Functions ==============
@@ -285,7 +291,10 @@ def _compute_discount(dtype, discount_value, max_discount, applicable_subtotal, 
 
 
 def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo_ids, voucher_codes, lock: bool = False):
-    """Hitung diskon promo + voucher (stacking berurutan) di atas base_amount.
+    """Hitung diskon promo + voucher (bertingkat per item) di atas base_amount.
+
+    - is_stackable=0 → hanya berlaku sendirian; dipilih kombinasi dengan
+      potongan terbesar, sisanya ditolak dengan alasan.
 
     - promo_ids / voucher_codes dideduplikasi di sini.
     - Kuota (usage_limit), per_user_limit dan is_single_use menghitung juga
@@ -323,6 +332,8 @@ def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo
         return restricted, matched, float(base_amount)
 
     is_new_member = None
+    # Kandidat yang lolos validasi (kuota, limit, cakupan, min. belanja)
+    candidates = []
 
     # ---------- Promos ----------
     for pid in dedupe_promo_ids(promo_ids):
@@ -379,19 +390,11 @@ def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo
             reject("promo", pid, name, f"Promo '{name}' membutuhkan minimum pembelian {_fmt_rp(min_purchase)}")
             continue
 
-        this_discount = _compute_discount(
-            promo["promo_type"], promo.get("discount_value"), promo.get("max_discount"),
-            min(applicable_subtotal, remaining), matched,
-        )
-        this_discount = round(min(this_discount, remaining), 2)
-        if this_discount <= 0:
-            reject("promo", pid, name, f"Promo '{name}' tidak memberikan potongan untuk keranjang ini")
-            continue
-
-        remaining -= this_discount
-        result["promo_discount"] += this_discount
-        result["applied_promo_ids"].append(pid)
-        result["breakdown"]["promos"].append({"id": pid, "name": name, "amount": this_discount})
+        candidates.append({
+            "kind": "promo", "id": pid, "name": name, "row": promo,
+            "dtype": promo["promo_type"], "matched": matched, "restricted": restricted,
+            "stackable": bool(promo.get("is_stackable", 1)),
+        })
 
     # ---------- Vouchers ----------
     for code in normalize_voucher_codes(voucher_codes):
@@ -433,19 +436,91 @@ def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo
             reject("voucher", vcode, vcode, f"Voucher {vcode} membutuhkan minimum pembelian {_fmt_rp(min_purchase)}")
             continue
 
-        this_discount = _compute_discount(
-            voucher["voucher_type"], voucher.get("discount_value"), voucher.get("max_discount"),
-            min(applicable_subtotal, remaining), matched,
-        )
-        this_discount = round(min(this_discount, remaining), 2)
-        if this_discount <= 0:
-            reject("voucher", vcode, vcode, f"Voucher {vcode} tidak memberikan potongan untuk keranjang ini")
-            continue
+        candidates.append({
+            "kind": "voucher", "id": voucher["id"], "code": vcode, "name": vcode, "row": voucher,
+            "dtype": voucher["voucher_type"], "matched": matched, "restricted": restricted,
+            "stackable": bool(voucher.get("is_stackable", 1)),
+        })
 
-        remaining -= this_discount
-        result["voucher_discount"] += this_discount
-        result["applied_voucher_codes"].append(vcode)
-        result["breakdown"]["vouchers"].append({"id": voucher["id"], "code": vcode, "amount": this_discount})
+    # ---------- Pilih kombinasi ----------
+    # Promo/voucher "tidak bisa digabung" hanya berlaku sendirian. Bandingkan
+    # (a) semua yang bisa digabung, dan (b) tiap yang tidak bisa digabung
+    # sendirian → pakai potongan terbesar.
+    item_amounts = [float(i["subtotal"]) for i in transaction_items]
+    items_total = sum(item_amounts)
+    factor = (float(base_amount) / items_total) if items_total > 0 else 0.0
+    base_item_amounts = [a * factor for a in item_amounts]
+
+    def evaluate(option):
+        """Potongan bertingkat per item: tiap promo/voucher dihitung dari sisa
+        harga item yang dicakupnya (setelah potongan sebelumnya)."""
+        rem = list(base_item_amounts)
+        applied, zero = [], []
+        for c in option:
+            if c["restricted"]:
+                idx = [k for k, it in enumerate(transaction_items) if it in c["matched"]]
+            else:
+                idx = list(range(len(transaction_items)))
+            applicable = sum(rem[k] for k in idx) if transaction_items else float(base_amount)
+            row = c["row"]
+            d = _compute_discount(
+                c["dtype"], row.get("discount_value"), row.get("max_discount"),
+                applicable, c["matched"],
+            )
+            # Dibulatkan ke rupiah utuh
+            d = float(round(min(d, applicable)))
+            if d <= 0:
+                zero.append(c)
+                continue
+            for k in idx:
+                if applicable > 0:
+                    rem[k] -= d * rem[k] / applicable
+            applied.append((c, d))
+        total = round(sum(d for _, d in applied), 2)
+        return total, applied, zero, (sum(rem) if transaction_items else max(0.0, float(base_amount) - total))
+
+    stackables = [c for c in candidates if c["stackable"]]
+    options = []
+    if stackables:
+        options.append(stackables)
+    options += [[c] for c in candidates if not c["stackable"]]
+
+    best = None
+    for opt in options:
+        ev = evaluate(opt)
+        # Seri → utamakan kombinasi yang bisa digabung (urutan pertama)
+        if best is None or ev[0] > best[1][0]:
+            best = (opt, ev)
+
+    chosen = best[0] if best else []
+    remaining = best[1][3] if best else remaining
+    chosen_ids = {id(c) for c in chosen}
+    for c in candidates:
+        if id(c) in chosen_ids:
+            continue
+        label = f"Promo '{c['name']}'" if c["kind"] == "promo" else f"Voucher {c['name']}"
+        if not c["stackable"]:
+            msg = f"{label} tidak bisa digabung dengan promo/voucher lain — dipakai kombinasi dengan potongan terbesar"
+        else:
+            other = chosen[0]
+            other_label = f"promo '{other['name']}'" if other["kind"] == "promo" else f"voucher {other['name']}"
+            msg = f"{label} tidak bisa dipakai bersama {other_label} (tidak bisa digabung)"
+        reject(c["kind"], c["id"] if c["kind"] == "promo" else c["code"], c["name"], msg)
+
+    if best:
+        for c in best[1][2]:
+            label = f"Promo '{c['name']}'" if c["kind"] == "promo" else f"Voucher {c['name']}"
+            reject(c["kind"], c["id"] if c["kind"] == "promo" else c["code"], c["name"],
+                   f"{label} tidak memberikan potongan untuk keranjang ini")
+        for c, d in best[1][1]:
+            if c["kind"] == "promo":
+                result["promo_discount"] += d
+                result["applied_promo_ids"].append(c["id"])
+                result["breakdown"]["promos"].append({"id": c["id"], "name": c["name"], "amount": d})
+            else:
+                result["voucher_discount"] += d
+                result["applied_voucher_codes"].append(c["code"])
+                result["breakdown"]["vouchers"].append({"id": c["id"], "code": c["code"], "amount": d})
 
     result["promo_discount"] = round(result["promo_discount"], 2)
     result["voucher_discount"] = round(result["voucher_discount"], 2)
@@ -516,6 +591,49 @@ def load_tax_settings(cursor):
     }
 
 
+def reserved_stock(cursor, branch_id: int, product_id: int, exclude_transaction_id: int = None) -> int:
+    """Qty produk yang sudah direservasi transaksi PENDING (belum dipotong dari
+    stok karena stok baru dipotong saat approve) di cabang yang sama."""
+    sql = (
+        "SELECT COALESCE(SUM(ti.quantity), 0) AS qty FROM transaction_items ti "
+        "JOIN transactions t ON t.id = ti.transaction_id "
+        "WHERE t.payment_status = 'pending' AND t.branch_id = %s "
+        "AND ti.item_type = 'product' AND ti.item_id = %s"
+    )
+    params = [branch_id, product_id]
+    if exclude_transaction_id:
+        sql += " AND t.id <> %s"
+        params.append(exclude_transaction_id)
+    cursor.execute(sql, params)
+    return int(cursor.fetchone()["qty"] or 0)
+
+
+def _check_product_stock(cursor, branch_id: int, product_qty: dict, *, lock: bool, respect_reservations: bool):
+    """Validasi stok produk (non-rental) per cabang. lock=True → baris
+    branch_product_stock dikunci supaya checkout bersamaan untuk produk yang
+    sama diserialisasi (hitungan reservasi tidak balapan). Urutan kunci:
+    stok → promo/voucher (sama seperti approve)."""
+    for product_id in sorted(product_qty):
+        name, qty = product_qty[product_id]
+        cursor.execute(
+            "SELECT stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s"
+            + (" FOR UPDATE" if lock else ""),
+            (branch_id, product_id),
+        )
+        row = cursor.fetchone()
+        stock = int(row["stock"] or 0) if row else 0
+        reserved = reserved_stock(cursor, branch_id, product_id) if respect_reservations else 0
+        available = max(0, stock - reserved)
+        if available < qty:
+            message = f"Stok {name} tidak mencukupi"
+            if reserved and stock >= qty:
+                message += f" (tersedia {available}, sebagian stok sedang dipesan di transaksi yang menunggu pembayaran)"
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error_code": "INSUFFICIENT_STOCK", "message": message},
+            )
+
+
 def price_cart(
     cursor,
     items,
@@ -526,12 +644,17 @@ def price_cart(
     discount_type: Optional[str] = None,
     discount_value: Optional[float] = None,
     lock: bool = False,
+    respect_reservations: bool = True,
 ):
     """Single source of truth harga keranjang (dipakai checkout CMS, checkout
     member, dan endpoint quote). Validasi item, stok, trainer PT, diskon manual,
     promo, voucher, pajak & service charge. Raise HTTPException untuk item
     yang tidak valid; promo/voucher yang tidak berlaku dikembalikan di
-    `rejected` (checkout memperlakukannya sebagai error)."""
+    `rejected` (checkout memperlakukannya sebagai error).
+
+    respect_reservations=True → stok yang tersedia dikurangi qty yang sudah
+    "direservasi" transaksi PENDING lain (checkout member & POS non-tunai).
+    POS tunai memakai False karena stok langsung dipotong (guarded decrement)."""
     if not items:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -540,6 +663,7 @@ def price_cart(
 
     transaction_items = []
     subtotal = 0.0
+    product_qty = {}  # product_id -> [nama, total qty di keranjang]
 
     for item in items:
         item_type = item.item_type
@@ -564,17 +688,10 @@ def price_cart(
                 },
             )
 
-        # Check stock for products
+        # Stok produk dicek setelah loop (qty produk yang sama digabung)
         if item_type == "product" and not item_details.get("is_rental"):
-            current_stock = item_details.get("stock") or 0
-            if current_stock < quantity:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error_code": "INSUFFICIENT_STOCK",
-                        "message": f"Stok {item_details['name']} tidak mencukupi",
-                    },
-                )
+            entry = product_qty.setdefault(int(item.item_id), [item_details["name"], 0])
+            entry[1] += quantity
 
         trainer_id = getattr(item, "trainer_id", None)
         if item_type == "pt_package":
@@ -611,6 +728,8 @@ def price_cart(
             "trainer_id": trainer_id,
         })
 
+    _check_product_stock(cursor, branch_id, product_qty, lock=lock, respect_reservations=respect_reservations)
+
     subtotal = round(subtotal, 2)
     transaction_discount_amount = _manual_discount(discount_type, discount_value, subtotal, "transaksi")
     base_amount = round(max(0.0, subtotal - transaction_discount_amount), 2)
@@ -619,9 +738,10 @@ def price_cart(
     subtotal_after_discount = disc["remaining"]
 
     tax = load_tax_settings(cursor)
-    tax_amount = round(subtotal_after_discount * tax["tax_percentage"] / 100, 2) if tax["tax_enabled"] else 0.0
+    # Pajak & service dibulatkan ke rupiah utuh (total selalu tanpa sen)
+    tax_amount = float(round(subtotal_after_discount * tax["tax_percentage"] / 100)) if tax["tax_enabled"] else 0.0
     service_charge_amount = (
-        round(subtotal_after_discount * tax["service_charge_percentage"] / 100, 2) if tax["service_charge_enabled"] else 0.0
+        float(round(subtotal_after_discount * tax["service_charge_percentage"] / 100)) if tax["service_charge_enabled"] else 0.0
     )
     grand_total = round(max(0.0, subtotal_after_discount + tax_amount + service_charge_amount), 2)
 
@@ -792,6 +912,7 @@ def _resolve_cms_buyer(cursor, request: CheckoutRequest, auth: dict):
 
 
 def _cms_price(cursor, request: CheckoutRequest, buyer_user_id, branch_id, lock=False):
+    is_cash = request.payment_method == "cash"
     return price_cart(
         cursor,
         request.items,
@@ -802,6 +923,7 @@ def _cms_price(cursor, request: CheckoutRequest, buyer_user_id, branch_id, lock=
         discount_type=request.discount_type,
         discount_value=request.discount_value,
         lock=lock,
+        respect_reservations=not is_cash,
     )
 
 
@@ -841,8 +963,21 @@ def checkout(
     """
     Create a new transaction with multiple items.
     Supports membership, class pass, PT package, products, rentals.
+
+    - payment_method 'cash' (kasir): WAJIB `pin` kasir → transaksi langsung
+      'paid' (approved_by = kasir), item diaktifkan, stok dipotong, pemakaian
+      promo/voucher dicatat — lewat jalur yang sama dengan approve-payment.
+    - Non-tunai: transaksi 'pending' menunggu approve (transaction.update).
     """
     check_permission(auth, "transaction.create")
+
+    is_cash = request.payment_method == "cash"
+    pin = (request.pin or "").strip()
+    if is_cash and not pin:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error_code": "PIN_REQUIRED", "message": "PIN kasir wajib diisi untuk transaksi tunai"},
+        )
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -850,7 +985,15 @@ def checkout(
     try:
         set_read_committed(cursor)
 
+        if is_cash:
+            # PIN kasir sendiri (lockout sama dengan approve/refund)
+            verify_pin_inline(cursor, conn, auth["user_id"], pin)
+
         buyer_user_id, staff_id = _resolve_cms_buyer(cursor, request, auth)
+
+        if is_cash and buyer_user_id:
+            # Urutan kunci sama dengan approve: user member → stok → promo/voucher
+            cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (buyer_user_id,))
 
         # Get branch code
         cursor.execute("SELECT code FROM branches WHERE id = %s", (branch_id,))
@@ -878,16 +1021,28 @@ def checkout(
             customer_email=request.customer_email,
         )
 
-        # NOTE: Item processing (stock deduction, membership activation, etc.)
-        # and discount usage logging are handled in approve-payment endpoint.
-        # Checkout only creates the pending transaction + items.
+        data = checkout_response_data(pricing, transaction_id, transaction_code)
 
+        if is_cash:
+            # Tunai di kasir: langsung lunas lewat jalur yang sama dengan approve-payment
+            transaction = _lock_pending_transaction(cursor, transaction_id)
+            _complete_payment(cursor, transaction, auth["user_id"], "[PAID-CASH]", "Tunai di kasir")
+            conn.commit()
+            data.update({"payment_status": "paid", "paid_amount": pricing["grand_total"], "approved_by": auth["user_id"]})
+            return {
+                "success": True,
+                "message": "Transaksi tunai berhasil, item telah diaktifkan",
+                "data": data,
+            }
+
+        # Non-tunai: aktivasi item, potong stok & catat promo/voucher dilakukan
+        # saat approve-payment. Checkout hanya membuat transaksi pending + item.
         conn.commit()
 
         return {
             "success": True,
             "message": "Transaksi berhasil dibuat, menunggu persetujuan",
-            "data": checkout_response_data(pricing, transaction_id, transaction_code),
+            "data": data,
         }
 
     except HTTPException:
@@ -945,7 +1100,7 @@ def get_my_transaction_history(
             trx["items"] = cursor.fetchall()
 
             # Format decimals
-            for key in ["subtotal", "discount_amount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount"]:
+            for key in ["subtotal", "discount_amount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
                 if trx.get(key):
                     trx[key] = float(trx[key])
 
@@ -1006,6 +1161,8 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
         # Check permission - member can only view their own
         if transaction["user_id"] != auth["user_id"]:
             check_permission(auth, "transaction.view")
+            # Staff/role terbatas hanya boleh melihat transaksi cabangnya sendiri
+            _ensure_branch_access(cursor, auth, transaction["branch_id"])
 
         # Get items
         cursor.execute(
@@ -1023,7 +1180,7 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
             transaction["member"] = cursor.fetchone()
 
         # Format decimals
-        for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount"]:
+        for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
             if transaction.get(key):
                 transaction[key] = float(transaction[key])
         transaction["discount_breakdown"] = _parse_json(transaction.get("discount_breakdown"))
@@ -1111,7 +1268,8 @@ def get_all_transactions(
                 COUNT(*) as total_transactions,
                 SUM(grand_total) as total_revenue,
                 SUM(CASE WHEN payment_status = 'paid' THEN grand_total ELSE 0 END) as paid_amount,
-                SUM(CASE WHEN payment_status = 'refunded' THEN grand_total ELSE 0 END) as refunded_amount
+                SUM(CASE WHEN payment_status = 'refunded'
+                         THEN COALESCE(refund_amount, NULLIF(paid_amount, 0), grand_total) ELSE 0 END) as refunded_amount
             FROM transactions t
             {where_sql}
             """,
@@ -1143,7 +1301,7 @@ def get_all_transactions(
 
         # Format decimals
         for trx in transactions:
-            for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount"]:
+            for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
                 if trx.get(key):
                     trx[key] = float(trx[key])
             trx["discount_breakdown"] = _parse_json(trx.get("discount_breakdown"))
@@ -1196,13 +1354,234 @@ def _revert_discount_usages(cursor, transaction_id: int):
     return len(usages)
 
 
+def _round_100(value: float) -> float:
+    """Bulatkan ke kelipatan Rp 100 terdekat (setengah ke atas), tidak pernah negatif."""
+    return float(max(0, math.floor(max(0.0, value) / 100.0 + 0.5) * 100))
+
+
+def _refund_base_amount(transaction: dict) -> float:
+    """Nominal yang benar-benar dibayar (paid_amount; transaksi lama → grand_total)."""
+    paid = float(transaction.get("paid_amount") or 0)
+    return paid if paid > 0 else float(transaction.get("grand_total") or 0)
+
+
+def _membership_units(m: dict, details: dict, qty: int, today: date):
+    """(total, terpakai, satuan) satu baris membership. Durasi: hari inklusif;
+    visit-based: kunjungan."""
+    if m["end_date"] is None:
+        total = int(details.get("visit_quota") or 0) * qty
+        if m.get("visit_remaining") is not None:
+            total = max(total, int(m["visit_remaining"]))
+            used = total - int(m["visit_remaining"])
+        else:
+            used = 0
+        if m["status"] in ("expired", "cancelled"):
+            used = total
+        return total, max(0, used), "kunjungan"
+    total = (m["end_date"] - m["start_date"]).days + 1
+    if m["status"] in ("expired", "cancelled"):
+        return total, total, "hari"
+    ref_day = today
+    if m["status"] == "frozen" and m.get("frozen_at"):
+        # Hari-hari selama freeze tidak dihitung terpakai
+        frozen_at = m["frozen_at"]
+        ref_day = min(today, frozen_at.date() if isinstance(frozen_at, datetime) else frozen_at)
+    used = (min(ref_day, m["end_date"]) - m["start_date"]).days + 1
+    return total, max(0, min(total, used)), "hari"
+
+
+def _build_refund_preview(cursor, transaction: dict) -> dict:
+    """Saran nominal refund prorata per item (tidak mengunci / mengubah apa pun).
+
+    - membership : hari terpakai (inklusif) vs total hari (visit-based: kunjungan)
+    - class pass : kredit terpakai vs total (booking mendatang yang akan dibatalkan
+                   refund tidak dihitung terpakai)
+    - paket PT   : sesi terpakai (attended + no_show + booking yang sudah mulai) vs total
+    - produk     : penuh (stok dikembalikan)
+    Nilai item = bagian item dari nominal yang dibayar (proporsional subtotal item,
+    sudah termasuk diskon transaksi & pajak). Dibulatkan ke Rp 100, tidak negatif.
+    """
+    transaction_id = transaction["id"]
+    now = datetime.now()
+    today = now.date()
+    paid = _refund_base_amount(transaction)
+
+    cursor.execute("SELECT * FROM transaction_items WHERE transaction_id = %s ORDER BY id", (transaction_id,))
+    items = cursor.fetchall()
+    subtotal_sum = sum(float(i["subtotal"] or 0) for i in items)
+
+    cursor.execute("SELECT * FROM member_memberships WHERE transaction_id = %s", (transaction_id,))
+    memberships = cursor.fetchall()
+    cursor.execute("SELECT * FROM member_class_passes WHERE transaction_id = %s", (transaction_id,))
+    passes = cursor.fetchall()
+    cursor.execute("SELECT * FROM member_pt_sessions WHERE transaction_id = %s", (transaction_id,))
+    pt_sessions = cursor.fetchall()
+
+    result_items = []
+    for item in items:
+        share = paid * float(item["subtotal"] or 0) / subtotal_sum if subtotal_sum > 0 else 0.0
+        metadata = _parse_json(item.get("metadata"), {}) or {}
+        details = metadata.get("details", {}) or {}
+        qty = max(1, int(item.get("quantity") or 1))
+        total_units, used_units, note = None, None, None
+        item_type = item["item_type"]
+
+        if item_type == "membership":
+            rows = [m for m in memberships if m["package_id"] == item["item_id"]]
+            total_units = used_units = 0
+            unit = "hari"
+            for m in rows:
+                t, u, unit = _membership_units(m, details, qty, today)
+                total_units += t
+                used_units += u
+            note = f"Terpakai {used_units} dari {total_units} {unit}" if rows else "Membership tidak ditemukan"
+        elif item_type == "class_pass":
+            rows = [p for p in passes if p["class_package_id"] == item["item_id"]]
+            total_units = used_units = 0
+            for p in rows:
+                total = int(p["total_classes"] or 0)
+                if p["status"] == "expired":
+                    used = total
+                else:
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS cnt FROM class_bookings cb
+                        JOIN class_schedules cs ON cs.id = cb.schedule_id
+                        WHERE cb.class_pass_id = %s AND cb.status = 'booked'
+                          AND TIMESTAMP(cb.class_date, cs.start_time) > %s
+                        """,
+                        (p["id"], now),
+                    )
+                    future_booked = cursor.fetchone()["cnt"]
+                    used = max(0, int(p["used_classes"] or 0) - future_booked)
+                total_units += total
+                used_units += min(total, used)
+            note = f"Terpakai {used_units} dari {total_units} kelas" if rows else "Class pass tidak ditemukan"
+        elif item_type == "pt_package":
+            rows = [s for s in pt_sessions if s["pt_package_id"] == item["item_id"]]
+            total_units = used_units = 0
+            for s in rows:
+                total = int(s["total_sessions"] or 0)
+                if s["status"] == "expired":
+                    used = total
+                else:
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS cnt FROM pt_bookings
+                        WHERE member_pt_session_id = %s
+                          AND (status IN ('attended', 'no_show')
+                               OR (status = 'booked' AND TIMESTAMP(booking_date, start_time) <= %s))
+                        """,
+                        (s["id"], now),
+                    )
+                    used = cursor.fetchone()["cnt"]
+                total_units += total
+                used_units += min(total, used)
+            note = f"Terpakai {used_units} dari {total_units} sesi" if rows else "Paket PT tidak ditemukan"
+        elif item_type == "product":
+            note = "Produk dikembalikan ke stok (refund penuh)"
+        else:
+            note = "Refund penuh"
+
+        if total_units:
+            suggested = share * (total_units - used_units) / total_units
+        elif total_units == 0 and item_type in PACKAGE_ITEM_TYPES:
+            suggested = 0.0
+        else:
+            suggested = share
+        result_items.append({
+            "item_type": item_type,
+            "item_name": item["item_name"],
+            "subtotal": float(item["subtotal"] or 0),
+            "total_units": total_units,
+            "used_units": used_units,
+            "suggested_amount": _round_100(suggested),
+            "note": note,
+        })
+
+    suggested_total = min(paid, sum(i["suggested_amount"] for i in result_items))
+    return {
+        "paid_amount": paid,
+        "suggested_amount": suggested_total,
+        "items": result_items,
+    }
+
+
+@router.get("/{transaction_id}/refund-preview")
+def refund_preview(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Saran nominal refund prorata (hanya baca). Dipakai dialog refund CMS."""
+    check_permission(auth, "transaction.update")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute("SELECT * FROM transactions WHERE id = %s", (transaction_id,))
+        transaction = cursor.fetchone()
+        if transaction:
+            _ensure_branch_access(cursor, auth, transaction["branch_id"])
+        if not transaction or transaction["payment_status"] != "paid":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "TRANSACTION_NOT_FOUND", "message": "Transaksi tidak ditemukan atau sudah di-refund"},
+            )
+        return {"success": True, "data": _build_refund_preview(cursor, transaction)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error building refund preview: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "REFUND_PREVIEW_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def _promote_waitlist_after_refund(sessions: set) -> None:
+    """Promosi waitlist untuk kursi yang lepas karena refund. Dijalankan SETELAH
+    refund di-commit, di koneksi/transaksi terpisah: gagal (termasuk deadlock /
+    lock wait yang di-raise ulang oleh promote_sessions_waitlist) hanya dicatat dan
+    tidak pernah membatalkan atau setengah-membatalkan refund."""
+    if not sessions:
+        return
+    conn = None
+    cursor = None
+    try:
+        from app.routers.cms.memberships import promote_sessions_after_commit
+
+        # Koneksi baru: satu transaksi per sesi + retry deadlock/lock wait (helper domain B)
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        promote_sessions_after_commit(conn, cursor, sessions, "refund")
+    except Exception as e:  # noqa: BLE001
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+        logger.warning(f"Promosi waitlist setelah refund gagal ({sessions}): {e}", exc_info=True)
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
 @router.post("/{transaction_id}/refund")
 def refund_transaction(
     transaction_id: int,
     request: RefundRequest,
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Refund a transaction (requires PIN verification + reason)"""
+    """Refund transaksi (PIN + alasan wajib; refund_amount opsional, default penuh).
+
+    Semua perubahan dalam SATU transaksi DB (tidak pernah setengah jalan).
+    Urutan kunci: baris transaksi → entitlement (membership, antrian membership,
+    class pass, paket PT) → booking → stok → promo/voucher. class_schedules tidak
+    dikunci; promosi waitlist dijalankan setelah commit di transaksi terpisah.
+    Hanya booking yang BELUM mulai (tanggal+jam mulai > sekarang) yang dibatalkan.
+    """
     check_permission(auth, "transaction.update")
 
     reason = (request.reason or "").strip()
@@ -1214,12 +1593,13 @@ def refund_transaction(
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
+    promote_sessions = set()
 
     try:
         # Verify PIN inline
         verify_pin_inline(cursor, conn, auth["user_id"], request.pin)
 
-        # Lock transaction row — cegah refund ganda bersamaan
+        # 1) Lock transaction row — cegah refund ganda bersamaan
         cursor.execute(
             "SELECT * FROM transactions WHERE id = %s FOR UPDATE",
             (transaction_id,),
@@ -1234,17 +1614,70 @@ def refund_transaction(
                 detail={"error_code": "TRANSACTION_NOT_FOUND", "message": "Transaksi tidak ditemukan atau sudah di-refund"},
             )
 
-        now = datetime.now()
-        today = date.today()
+        paid = _refund_base_amount(transaction)
+        refund_amount = paid if request.refund_amount is None else round(float(request.refund_amount), 2)
+        if not (0 < refund_amount <= paid):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error_code": "INVALID_REFUND_AMOUNT",
+                    "message": f"Nominal refund harus lebih dari 0 dan maksimal {_fmt_rp(paid)}",
+                },
+            )
 
-        # Update status (guarded)
+        now = datetime.now()
+        today = now.date()
+        cancel_reason = f"Refund: {reason}"[:255]
+
+        # 2) Lock entitlement rows
+        cursor.execute(
+            """
+            SELECT * FROM member_memberships
+            WHERE transaction_id = %s AND status IN ('active', 'frozen')
+            ORDER BY start_date DESC, id DESC
+            FOR UPDATE
+            """,
+            (transaction_id,),
+        )
+        memberships = cursor.fetchall()
+        membership_ids = [m["id"] for m in memberships]
+        if memberships:
+            # Membership antrian milik user yang sama (akan digeser maju)
+            cursor.execute(
+                """
+                SELECT id FROM member_memberships
+                WHERE user_id = %s AND status = 'active' AND start_date > %s
+                ORDER BY id
+                FOR UPDATE
+                """,
+                (transaction["user_id"], today),
+            )
+            cursor.fetchall()
+
+        cursor.execute(
+            "SELECT id FROM member_class_passes WHERE transaction_id = %s AND status = 'active' ORDER BY id FOR UPDATE",
+            (transaction_id,),
+        )
+        pass_ids = [r["id"] for r in cursor.fetchall()]
+
+        cursor.execute(
+            "SELECT id FROM member_pt_sessions WHERE transaction_id = %s AND status = 'active' ORDER BY id FOR UPDATE",
+            (transaction_id,),
+        )
+        pt_ids = [r["id"] for r in cursor.fetchall()]
+
+        # Update status transaksi (guarded)
         cursor.execute(
             """
             UPDATE transactions
-            SET payment_status = 'refunded', notes = CONCAT(IFNULL(notes, ''), %s), updated_at = %s
+            SET payment_status = 'refunded', refund_amount = %s, refunded_at = %s, refunded_by = %s,
+                notes = CONCAT(IFNULL(notes, ''), %s), updated_at = %s
             WHERE id = %s AND payment_status = 'paid'
             """,
-            (f"\n[REFUND] {reason}", now, transaction_id),
+            (
+                refund_amount, now, auth["user_id"],
+                f"\n[REFUND] {_fmt_rp(refund_amount)} - {reason}", now, transaction_id,
+            ),
         )
         if cursor.rowcount != 1:
             raise HTTPException(
@@ -1252,14 +1685,114 @@ def refund_transaction(
                 detail={"error_code": "TRANSACTION_ALREADY_PROCESSED", "message": "Transaksi sudah diproses oleh admin lain"},
             )
 
-        # Restore stock for products to branch_product_stock
+        # Membership: batalkan, lalu geser membership antrian agar tidak ada jeda
+        # (seperti unfreeze_membership_row, tapi mundur sebanyak sisa hari yang dihapus).
+        # Diproses dari start_date terbaru supaya beberapa membership dalam satu
+        # transaksi tetap bergeser dengan benar.
+        shifted_memberships = 0
+        for m in memberships:
+            cursor.execute(
+                """
+                UPDATE member_memberships
+                SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
+                WHERE id = %s
+                """,
+                (now, cancel_reason, now, m["id"]),
+            )
+            if m["end_date"] is None or m["end_date"] < today:
+                continue
+            removed_days = (m["end_date"] - max(m["start_date"], today)).days + 1
+            if removed_days <= 0:
+                continue
+            ph = ",".join(["%s"] * len(membership_ids))
+            cursor.execute(
+                f"""
+                UPDATE member_memberships
+                SET start_date = DATE_SUB(start_date, INTERVAL %s DAY),
+                    end_date = CASE WHEN end_date IS NULL THEN NULL
+                                    ELSE DATE_SUB(end_date, INTERVAL %s DAY) END,
+                    updated_at = %s
+                WHERE user_id = %s AND id NOT IN ({ph})
+                  AND status = 'active'
+                  AND start_date > %s
+                """,
+                [removed_days, removed_days, now, m["user_id"]] + membership_ids + [m["end_date"]],
+            )
+            shifted_memberships += cursor.rowcount
+
+        # 3) Booking: hanya yang belum mulai. SELECT biasa (tanpa kunci) untuk
+        # menentukan kandidat, lalu UPDATE per id dengan guard status (mengunci
+        # baris booking saja, bukan class_schedules).
+        cancelled_bookings = {"class": 0, "pt": 0}
+        class_conds, class_params = [], []
+        if membership_ids:
+            class_conds.append(f"cb.membership_id IN ({','.join(['%s'] * len(membership_ids))})")
+            class_params += membership_ids
+        if pass_ids:
+            class_conds.append(f"cb.class_pass_id IN ({','.join(['%s'] * len(pass_ids))})")
+            class_params += pass_ids
+        if class_conds:
+            cursor.execute(
+                f"""
+                SELECT cb.id, cb.schedule_id, cb.class_date
+                FROM class_bookings cb
+                JOIN class_schedules cs ON cs.id = cb.schedule_id
+                WHERE ({' OR '.join(class_conds)})
+                  AND cb.status = 'booked'
+                  AND TIMESTAMP(cb.class_date, cs.start_time) > %s
+                ORDER BY cb.id
+                """,
+                class_params + [now],
+            )
+            for b in cursor.fetchall():
+                cursor.execute(
+                    """
+                    UPDATE class_bookings
+                    SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
+                    WHERE id = %s AND status = 'booked'
+                    """,
+                    (now, REFUND_BOOKING_REASON, now, b["id"]),
+                )
+                if cursor.rowcount == 1:
+                    cancelled_bookings["class"] += 1
+                    promote_sessions.add((b["schedule_id"], b["class_date"]))
+
+        if pass_ids:
+            ph = ",".join(["%s"] * len(pass_ids))
+            cursor.execute(
+                f"UPDATE member_class_passes SET status = 'expired', updated_at = %s WHERE id IN ({ph})",
+                [now] + pass_ids,
+            )
+
+        if pt_ids:
+            ph = ",".join(["%s"] * len(pt_ids))
+            # Batalkan booking PT yang belum mulai lewat helper domain PT (status
+            # guard + cancelled_at), TANPA refund sesi karena paketnya di-refund.
+            cursor.execute(
+                f"""
+                SELECT id FROM pt_bookings
+                WHERE member_pt_session_id IN ({ph}) AND status = 'booked'
+                  AND TIMESTAMP(booking_date, start_time) > %s
+                ORDER BY id
+                """,
+                pt_ids + [now],
+            )
+            for b in cursor.fetchall():
+                if cancel_pt_booking(cursor, b["id"], reason=REFUND_BOOKING_REASON, refund=False):
+                    cancelled_bookings["pt"] += 1
+            # Baru setelah itu paket di-expire (refresh_package_status di helper
+            # tidak boleh menimpa status expired ini).
+            cursor.execute(
+                f"UPDATE member_pt_sessions SET status = 'expired', updated_at = %s WHERE id IN ({ph})",
+                [now] + pt_ids,
+            )
+
+        # 4) Kembalikan stok produk ke branch_product_stock cabang transaksi
         cursor.execute(
-            "SELECT * FROM transaction_items WHERE transaction_id = %s AND item_type = 'product'",
+            "SELECT * FROM transaction_items WHERE transaction_id = %s AND item_type = 'product' ORDER BY item_id",
             (transaction_id,),
         )
-        product_items = cursor.fetchall()
-
-        for item in product_items:
+        for item in cursor.fetchall():
             cursor.execute(
                 "SELECT stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s FOR UPDATE",
                 (transaction["branch_id"], item["item_id"]),
@@ -1291,115 +1824,49 @@ def refund_transaction(
                 ),
             )
 
-        cancelled_bookings = {"class": 0, "pt": 0}
-
-        # Memberships (active / frozen) created by this transaction
-        cursor.execute(
-            "SELECT id FROM member_memberships WHERE transaction_id = %s AND status IN ('active', 'frozen') FOR UPDATE",
-            (transaction_id,),
-        )
-        membership_ids = [r["id"] for r in cursor.fetchall()]
-        if membership_ids:
-            ph = ",".join(["%s"] * len(membership_ids))
-            cursor.execute(
-                f"""
-                UPDATE member_memberships
-                SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
-                WHERE id IN ({ph})
-                """,
-                [now, f"Refund: {reason}"[:255], now] + membership_ids,
-            )
-            cursor.execute(
-                f"""
-                UPDATE class_bookings
-                SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
-                WHERE membership_id IN ({ph}) AND status = 'booked' AND class_date >= %s
-                """,
-                [now, REFUND_BOOKING_REASON, now] + membership_ids + [today],
-            )
-            cancelled_bookings["class"] += cursor.rowcount
-
-        # Class passes created by this transaction
-        cursor.execute(
-            "SELECT id FROM member_class_passes WHERE transaction_id = %s AND status = 'active' FOR UPDATE",
-            (transaction_id,),
-        )
-        pass_ids = [r["id"] for r in cursor.fetchall()]
-        if pass_ids:
-            ph = ",".join(["%s"] * len(pass_ids))
-            cursor.execute(
-                f"UPDATE member_class_passes SET status = 'expired', updated_at = %s WHERE id IN ({ph})",
-                [now] + pass_ids,
-            )
-            cursor.execute(
-                f"""
-                UPDATE class_bookings
-                SET status = 'cancelled', cancelled_at = %s, cancellation_reason = %s, updated_at = %s
-                WHERE class_pass_id IN ({ph}) AND status = 'booked' AND class_date >= %s
-                """,
-                [now, REFUND_BOOKING_REASON, now] + pass_ids + [today],
-            )
-            cancelled_bookings["class"] += cursor.rowcount
-
-        # PT sessions created by this transaction
-        cursor.execute(
-            "SELECT id FROM member_pt_sessions WHERE transaction_id = %s AND status = 'active' FOR UPDATE",
-            (transaction_id,),
-        )
-        pt_ids = [r["id"] for r in cursor.fetchall()]
-        if pt_ids:
-            ph = ",".join(["%s"] * len(pt_ids))
-            # Batalkan booking PT mendatang lewat helper domain PT (status guard
-            # + cancelled_at), TANPA refund sesi karena paketnya di-refund.
-            cursor.execute(
-                f"""
-                SELECT id FROM pt_bookings
-                WHERE member_pt_session_id IN ({ph}) AND status = 'booked' AND booking_date >= %s
-                """,
-                pt_ids + [today],
-            )
-            for b in cursor.fetchall():
-                if cancel_pt_booking(cursor, b["id"], reason=REFUND_BOOKING_REASON, refund=False):
-                    cancelled_bookings["pt"] += 1
-            # Baru setelah itu paket di-expire (refresh_package_status di helper
-            # tidak boleh menimpa status expired ini).
-            cursor.execute(
-                f"UPDATE member_pt_sessions SET status = 'expired', updated_at = %s WHERE id IN ({ph})",
-                [now] + pt_ids,
-            )
-
-        # Revert promo/voucher usage
+        # 5) Revert promo/voucher usage
         reverted_discounts = _revert_discount_usages(cursor, transaction_id)
 
         conn.commit()
-
-        return {
-            "success": True,
-            "message": "Transaksi berhasil di-refund",
-            "data": {
-                "transaction_id": transaction_id,
-                "cancelled_memberships": len(membership_ids),
-                "cancelled_class_passes": len(pass_ids),
-                "cancelled_pt_packages": len(pt_ids),
-                "cancelled_class_bookings": cancelled_bookings["class"],
-                "cancelled_pt_bookings": cancelled_bookings["pt"],
-                "reverted_discount_usages": reverted_discounts,
-            },
-        }
-
     except HTTPException:
         conn.rollback()
+        cursor.close()
+        conn.close()
         raise
     except Exception as e:
         conn.rollback()
+        cursor.close()
+        conn.close()
         logger.error(f"Error refunding transaction: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error_code": "REFUND_FAILED", "message": str(e)},
         )
-    finally:
-        cursor.close()
-        conn.close()
+    cursor.close()
+    conn.close()
+
+    # Kursi kelas yang lepas → promosikan waitlist (FIFO), setelah refund ter-commit
+    _promote_waitlist_after_refund(promote_sessions)
+
+    return {
+        "success": True,
+        "message": "Transaksi berhasil di-refund",
+        "data": {
+            "transaction_id": transaction_id,
+            "payment_status": "refunded",
+            "paid_amount": paid,
+            "refund_amount": refund_amount,
+            "refunded_at": now,
+            "cancelled_memberships": len(membership_ids),
+            "shifted_memberships": shifted_memberships,
+            "cancelled_class_passes": len(pass_ids),
+            "cancelled_pt_packages": len(pt_ids),
+            "cancelled_class_bookings": cancelled_bookings["class"],
+            "cancelled_pt_bookings": cancelled_bookings["pt"],
+            "reverted_discount_usages": reverted_discounts,
+        },
+    }
+
 
 
 # ============== Approve / Reject Payment ==============
@@ -1426,6 +1893,23 @@ def _membership_start_date(cursor, user_id: int) -> date:
     return today
 
 
+def inclusive_end_date(start: date, days: int) -> date:
+    """Masa berlaku INKLUSIF hari mulai: paket N hari → berakhir start + (N-1) hari
+    (Daily Pass: hari yang sama; 30 hari mulai 20 Des → berakhir 18 Jan)."""
+    return start + timedelta(days=max(1, int(days)) - 1)
+
+
+def _item_paid_share(item: dict, transaction: dict) -> float:
+    """Bagian item dari total setelah diskon level transaksi (manual/promo/voucher),
+    sebelum pajak. Fallback: subtotal item."""
+    item_subtotal = float(item.get("subtotal") or 0)
+    trx_subtotal = float(transaction.get("subtotal") or 0)
+    after = transaction.get("subtotal_after_discount")
+    if trx_subtotal > 0 and after is not None:
+        return item_subtotal * float(after) / trx_subtotal
+    return item_subtotal
+
+
 def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
     """Aktifkan semua item transaksi. Stok dipotong dari CABANG TRANSAKSI
     (bukan header cabang approver).
@@ -1435,6 +1919,7 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
         (visit-based: visit_quota × qty, class_quota × qty)
       - class pass → SATU pass dengan class_count × qty kelas, masa berlaku valid_days × qty
       - PT package → SATU paket dengan session_count × qty sesi, masa berlaku valid_days × qty
+    Masa berlaku inklusif hari mulai (lihat inclusive_end_date).
     """
     branch_id = transaction["branch_id"]
     target_user_id = transaction["user_id"]
@@ -1493,7 +1978,7 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
             else:
                 start_date_m = _membership_start_date(cursor, target_user_id)
                 if details.get("duration_days"):
-                    end_date_m = start_date_m + timedelta(days=int(details["duration_days"]) * qty)
+                    end_date_m = inclusive_end_date(start_date_m, int(details["duration_days"]) * qty)
             class_remaining = int(details["class_quota"]) * qty if details.get("class_quota") else None
             # auto_renew: dari metadata item (member checkout / job auto-renew domain F)
             # atau transaksi lama yang hanya menyimpannya di notes.
@@ -1515,7 +2000,7 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
 
         elif item["item_type"] == "class_pass" and target_user_id:
             start_date_c = date.today()
-            expire_date_c = start_date_c + timedelta(days=int(details.get("valid_days") or 30) * qty)
+            expire_date_c = inclusive_end_date(start_date_c, int(details.get("valid_days") or 30) * qty)
             cursor.execute(
                 """
                 INSERT INTO member_class_passes
@@ -1531,18 +2016,21 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
 
         elif item["item_type"] == "pt_package" and target_user_id:
             start_date_p = date.today()
-            expire_date_p = start_date_p + timedelta(days=int(details.get("valid_days") or 90) * qty)
+            expire_date_p = inclusive_end_date(start_date_p, int(details.get("valid_days") or 90) * qty)
             trainer_id = metadata.get("trainer_id") or details.get("trainer_id")
+            total_sessions = int(details.get("session_count") or 1) * qty
+            # Harga yang DIBAYAR per sesi (dasar komisi trainer), setelah diskon
+            price_per_session = round(_item_paid_share(item, transaction) / total_sessions, 2)
             cursor.execute(
                 """
                 INSERT INTO member_pt_sessions
-                (user_id, pt_package_id, transaction_id, trainer_id, total_sessions, used_sessions,
-                 start_date, expire_date, status, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                (user_id, pt_package_id, transaction_id, trainer_id, total_sessions, price_per_session,
+                 used_sessions, start_date, expire_date, status, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     target_user_id, item["item_id"], transaction_id, trainer_id,
-                    int(details.get("session_count") or 1) * qty, 0, start_date_p, expire_date_p, "active", now,
+                    total_sessions, price_per_session, 0, start_date_p, expire_date_p, "active", now,
                 ),
             )
 
@@ -1655,6 +2143,37 @@ def _lock_pending_transaction(cursor, transaction_id: int):
     return transaction
 
 
+def _complete_payment(cursor, transaction: dict, staff_user_id: int, label: str, reason: Optional[str] = None) -> None:
+    """Jalur tunggal pelunasan transaksi pending (dipakai approve-payment dan
+    checkout POS tunai): aktifkan item + potong stok cabang transaksi, catat
+    pemakaian promo/voucher, lalu tandai 'paid' (guarded). Baris transaksi harus
+    sudah dikunci (_lock_pending_transaction). Caller yang commit."""
+    transaction_id = transaction["id"]
+    cursor.execute("SELECT * FROM transaction_items WHERE transaction_id = %s", (transaction_id,))
+    items = cursor.fetchall()
+
+    _activate_items(cursor, transaction, items, staff_user_id)
+    _record_discount_usages(cursor, transaction)
+
+    now = datetime.now()
+    cursor.execute(
+        """
+        UPDATE transactions
+        SET payment_status = 'paid', paid_amount = grand_total, paid_at = %s,
+            approved_by = %s, approved_at = %s, updated_at = %s,
+            notes = CONCAT(IFNULL(notes, ''), %s)
+        WHERE id = %s AND payment_status = 'pending'
+        """,
+        (now, staff_user_id, now, now,
+         f"\n{label} by staff #{staff_user_id}" + (f" - {reason}" if reason else ""), transaction_id),
+    )
+    if cursor.rowcount != 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses sebelumnya (status bukan pending)"},
+        )
+
+
 @router.post("/{transaction_id}/approve-payment")
 def approve_payment(
     transaction_id: int,
@@ -1681,38 +2200,14 @@ def approve_payment(
         transaction = _lock_pending_transaction(cursor, transaction_id)
         _ensure_branch_access(cursor, auth, transaction["branch_id"])
 
-        cursor.execute("SELECT * FROM transaction_items WHERE transaction_id = %s", (transaction_id,))
-        items = cursor.fetchall()
-
-        _activate_items(cursor, transaction, items, auth["user_id"])
-        _record_discount_usages(cursor, transaction)
-
-        now = datetime.now()
-        cursor.execute(
-            """
-            UPDATE transactions
-            SET payment_status = 'paid', paid_amount = grand_total, paid_at = %s,
-                approved_by = %s, approved_at = %s, updated_at = %s,
-                notes = CONCAT(IFNULL(notes, ''), %s)
-            WHERE id = %s AND payment_status = 'pending'
-            """,
-            (
-                now, auth["user_id"], now, now,
-                f"\n[APPROVED] by staff #{auth['user_id']}" + (f" - {request.reason}" if request.reason else ""),
-                transaction_id,
-            ),
-        )
-        if cursor.rowcount != 1:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses sebelumnya (status bukan pending)"},
-            )
+        _complete_payment(cursor, transaction, auth["user_id"], "[APPROVED]", request.reason)
 
         conn.commit()
 
         return {
             "success": True,
             "message": "Pembayaran berhasil disetujui, item telah diaktifkan",
+            "data": {"transaction_id": transaction_id, "payment_status": "paid"},
         }
 
     except HTTPException:

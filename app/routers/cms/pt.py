@@ -9,7 +9,13 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token, check_permission, get_branch_id, require_branch_id
+from app.middleware import (
+    verify_bearer_token,
+    check_permission,
+    get_branch_id,
+    require_branch_id,
+    get_user_branch_scope,
+)
 from app.services.pt_service import (
     to_time,
     create_pt_booking,
@@ -95,7 +101,8 @@ def get_pt_packages(
     trainer_id: Optional[int] = Query(None),
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Get all PT packages"""
+    """Get all PT packages. Requires: pt.view"""
+    check_permission(auth, "pt.view")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -179,7 +186,7 @@ def cancel_pt_booking(
     Decision #5: staff cancel has NO cancel window and always refunds the
     session. Also works for past, still-`booked` sessions (resolving them).
     """
-    check_permission(auth, "trainer.update")
+    check_permission(auth, "pt.manage")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -321,7 +328,7 @@ def get_member_pt_sessions(
     status=active returns only packages usable today (active, not past
     expire_date); expired-by-date packages are reported as `expired`.
     """
-    check_permission(auth, "trainer.view")
+    check_permission(auth, "pt.view")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -380,6 +387,36 @@ def get_member_pt_sessions(
         conn.close()
 
 
+def _trainer_branch_ids(cursor, trainer_id: Optional[int]) -> set:
+    if not trainer_id:
+        return set()
+    cursor.execute("SELECT branch_id FROM trainer_branches WHERE trainer_id = %s", (trainer_id,))
+    return {row["branch_id"] for row in cursor.fetchall()}
+
+
+def _ensure_reassign_branch_scope(cursor, auth: dict, old_trainer_id: Optional[int],
+                                  new_trainer_id: int, future_bookings: list) -> None:
+    """
+    Pemanggil yang dibatasi cabang (staff / role custom) hanya boleh reassign
+    bila trainer lama & baru bertugas di cabangnya, dan semua jadwal mendatang
+    paket ini ada di cabangnya.
+    """
+    scope = get_user_branch_scope(auth["user_id"], cursor)
+    if not scope.get("restricted"):
+        return
+    allowed = set(scope.get("allowed") or [])
+    forbidden = HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error_code": "BRANCH_FORBIDDEN", "message": "Anda tidak memiliki akses ke cabang trainer / jadwal ini"},
+    )
+    if not (_trainer_branch_ids(cursor, new_trainer_id) & allowed):
+        raise forbidden
+    if old_trainer_id and not (_trainer_branch_ids(cursor, old_trainer_id) & allowed):
+        raise forbidden
+    if any(b["branch_id"] not in allowed for b in future_bookings):
+        raise forbidden
+
+
 @router.post("/member-sessions/{member_pt_session_id}/reassign-trainer")
 def reassign_member_pt_trainer(
     member_pt_session_id: int,
@@ -392,7 +429,7 @@ def reassign_member_pt_trainer(
     (rejected with a conflict list if the new trainer is busy or not assigned
     to the booking's branch) or cancelled + refunded (future_bookings=cancel).
     """
-    check_permission(auth, "trainer.update")
+    check_permission(auth, "pt.manage")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -441,6 +478,9 @@ def reassign_member_pt_trainer(
             (member_pt_session_id,),
         )
         future = cursor.fetchall()
+
+        # Staff / role terbatas cabang: hanya boleh reassign di cabangnya sendiri
+        _ensure_reassign_branch_scope(cursor, auth, pkg["trainer_id"], request.trainer_id, future)
 
         moved = cancelled = 0
         if future and request.future_bookings == "move":
@@ -511,7 +551,7 @@ def list_pt_bookings(
     status filter (`unresolved` = still booked after its end time), trainer /
     member filters and joined member/trainer/package names.
     """
-    check_permission(auth, "trainer.view")
+    check_permission(auth, "pt.view")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -610,7 +650,7 @@ def list_pt_bookings(
 @router.post("/packages", status_code=status.HTTP_201_CREATED)
 def create_pt_package(request: PTPackageCreate, auth: dict = Depends(verify_bearer_token)):
     """Create a new PT package (CMS)"""
-    check_permission(auth, "trainer.create")
+    check_permission(auth, "pt.package")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -669,7 +709,7 @@ def update_pt_package(
     package_id: int, request: PTPackageUpdate, auth: dict = Depends(verify_bearer_token)
 ):
     """Update a PT package (CMS)"""
-    check_permission(auth, "trainer.update")
+    check_permission(auth, "pt.package")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -748,7 +788,7 @@ def update_pt_package(
 @router.delete("/packages/{package_id}")
 def delete_pt_package(package_id: int, auth: dict = Depends(verify_bearer_token)):
     """Delete a PT package (soft delete)"""
-    check_permission(auth, "trainer.delete")
+    check_permission(auth, "pt.package")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -839,7 +879,7 @@ def mark_pt_attendance(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Mark PT booking as attended (CMS). Allowed any time after the session started."""
-    check_permission(auth, "trainer.update")
+    check_permission(auth, "pt.manage")
     _resolve_booking_cms(booking_id, "attended", auth, branch_id)
     return {
         "success": True,
@@ -864,7 +904,7 @@ def no_show_pt_booking(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Mark PT booking as no-show (CMS). Session stays consumed (decision #1)."""
-    check_permission(auth, "trainer.update")
+    check_permission(auth, "pt.manage")
     _resolve_booking_cms(booking_id, "no_show", auth, branch_id)
     return {
         "success": True,
@@ -885,7 +925,7 @@ def book_pt_for_member(
     Same rules as member booking (valid package, trainer from package, session
     duration, overlap checks, atomic deduction) except the advance-days limit.
     """
-    check_permission(auth, "trainer.create")
+    check_permission(auth, "pt.manage")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -944,7 +984,7 @@ def get_pt_bookings_calendar(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Get PT bookings summary grouped by date for calendar view"""
-    check_permission(auth, "trainer.view")
+    check_permission(auth, "pt.view")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -1037,7 +1077,7 @@ def get_pt_bookings_by_date(
     auth: dict = Depends(verify_bearer_token),
 ):
     """Get detailed PT bookings for a specific date"""
-    check_permission(auth, "trainer.view")
+    check_permission(auth, "pt.view")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)

@@ -3,6 +3,9 @@ CMS Promos Router - CRUD Promos & Vouchers
 """
 import json
 import logging
+import threading
+import time
+from collections import deque
 from datetime import datetime
 from typing import Optional, List, Union
 
@@ -34,6 +37,8 @@ class PromoCreate(BaseModel):
     per_user_limit: int = Field(1, ge=1)
     new_member_only: bool = False
     member_only: bool = False
+    # False → hanya berlaku sendirian (tidak bisa digabung promo/voucher lain)
+    is_stackable: bool = True
     is_active: bool = True
 
 
@@ -52,6 +57,7 @@ class PromoUpdate(BaseModel):
     per_user_limit: Optional[int] = Field(None, ge=1)
     new_member_only: Optional[bool] = None
     member_only: Optional[bool] = None
+    is_stackable: Optional[bool] = None
     is_active: Optional[bool] = None
 
 
@@ -67,6 +73,7 @@ class VoucherCreate(BaseModel):
     end_date: str
     usage_limit: int = Field(1, ge=1)
     is_single_use: bool = True
+    is_stackable: bool = True
     is_active: bool = True
 
 
@@ -82,7 +89,42 @@ class VoucherUpdate(BaseModel):
     end_date: Optional[str] = None
     usage_limit: Optional[int] = None
     is_single_use: Optional[bool] = None
+    is_stackable: Optional[bool] = None
     is_active: Optional[bool] = None
+
+
+# ============== Rate limit validasi voucher ==============
+# Sederhana & in-memory (per proses): maks VOUCHER_VALIDATE_MAX_ATTEMPTS
+# percobaan per user dalam VOUCHER_VALIDATE_WINDOW_SECONDS, untuk mencegah
+# tebak-tebakan kode voucher.
+VOUCHER_VALIDATE_MAX_ATTEMPTS = 20
+VOUCHER_VALIDATE_WINDOW_SECONDS = 5 * 60
+_voucher_attempts: dict = {}
+_voucher_lock = threading.Lock()
+
+
+def _check_voucher_rate_limit(user_id: int) -> None:
+    now = time.monotonic()
+    with _voucher_lock:
+        attempts = _voucher_attempts.setdefault(user_id, deque())
+        while attempts and now - attempts[0] > VOUCHER_VALIDATE_WINDOW_SECONDS:
+            attempts.popleft()
+        if len(attempts) >= VOUCHER_VALIDATE_MAX_ATTEMPTS:
+            retry_after = int(VOUCHER_VALIDATE_WINDOW_SECONDS - (now - attempts[0])) + 1
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error_code": "VOUCHER_RATE_LIMITED",
+                    "message": "Terlalu banyak percobaan validasi voucher. Coba lagi beberapa menit lagi.",
+                    "retry_after": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+        attempts.append(now)
+        # Bersihkan entri user lain yang sudah kosong supaya dict tidak membengkak
+        if len(_voucher_attempts) > 1000:
+            for uid in [k for k, v in _voucher_attempts.items() if not v]:
+                _voucher_attempts.pop(uid, None)
 
 
 # ============== Voucher Endpoints (must be before /{promo_id} routes) ==============
@@ -92,7 +134,8 @@ def get_active_promos(
     applicable_to: Optional[str] = Query(None),
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Get active promos available for checkout"""
+    """Get active promos available for checkout. Requires: promo.view"""
+    check_permission(auth, "promo.view")
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -115,7 +158,7 @@ def get_active_promos(
             f"""
             SELECT id, name, description, promo_type, discount_value, min_purchase, max_discount,
                    applicable_to, applicable_items, start_date, end_date, usage_limit, usage_count,
-                   per_user_limit, new_member_only, member_only
+                   per_user_limit, new_member_only, member_only, is_stackable
             FROM promos{where_sql}
             ORDER BY discount_value DESC
             """,
@@ -129,6 +172,7 @@ def get_active_promos(
             p["max_discount"] = float(p["max_discount"]) if p.get("max_discount") else None
             p["new_member_only"] = bool(p.get("new_member_only"))
             p["member_only"] = bool(p.get("member_only"))
+            p["is_stackable"] = bool(p.get("is_stackable", 1))
             if p.get("applicable_items") and isinstance(p["applicable_items"], str):
                 try:
                     p["applicable_items"] = json.loads(p["applicable_items"])
@@ -153,7 +197,9 @@ def validate_voucher(
     request: dict,
     auth: dict = Depends(verify_bearer_token),
 ):
-    """Validate a voucher code and return discount info"""
+    """Validate a voucher code and return discount info. Requires: transaction.create (POS)"""
+    check_permission(auth, "transaction.create")
+    _check_voucher_rate_limit(auth["user_id"])
     code = (request.get("code") or "").strip().upper()
     subtotal = float(request.get("subtotal", 0))
 
@@ -326,6 +372,7 @@ def get_vouchers(
             v["max_discount"] = float(v["max_discount"]) if v.get("max_discount") else None
             v["is_active"] = bool(v.get("is_active"))
             v["is_single_use"] = bool(v.get("is_single_use"))
+            v["is_stackable"] = bool(v.get("is_stackable", 1))
             if v.get("applicable_items") and isinstance(v["applicable_items"], str):
                 try:
                     v["applicable_items"] = json.loads(v["applicable_items"])
@@ -383,8 +430,8 @@ def create_voucher(request: VoucherCreate, auth: dict = Depends(verify_bearer_to
             """
             INSERT INTO vouchers
             (code, voucher_type, discount_value, min_purchase, max_discount,
-             applicable_to, applicable_items, start_date, end_date, usage_limit, is_single_use, is_active, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             applicable_to, applicable_items, start_date, end_date, usage_limit, is_single_use, is_stackable, is_active, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 request.code.upper(),
@@ -398,6 +445,7 @@ def create_voucher(request: VoucherCreate, auth: dict = Depends(verify_bearer_to
                 request.end_date,
                 request.usage_limit,
                 1 if request.is_single_use else 0,
+                1 if request.is_stackable else 0,
                 1 if request.is_active else 0,
                 datetime.now(),
             ),
@@ -475,7 +523,7 @@ def update_voucher(voucher_id: int, request: VoucherUpdate, auth: dict = Depends
                 update_fields.append(f"`{field}` = %s")
                 params.append(value)
 
-        for field in ["is_single_use", "is_active"]:
+        for field in ["is_single_use", "is_stackable", "is_active"]:
             value = getattr(request, field)
             if value is not None:
                 update_fields.append(f"`{field}` = %s")
@@ -594,6 +642,7 @@ def get_promos(
             p["is_active"] = bool(p.get("is_active"))
             p["new_member_only"] = bool(p.get("new_member_only"))
             p["member_only"] = bool(p.get("member_only"))
+            p["is_stackable"] = bool(p.get("is_stackable", 1))
             if p.get("applicable_items") and isinstance(p["applicable_items"], str):
                 try:
                     p["applicable_items"] = json.loads(p["applicable_items"])
@@ -644,8 +693,8 @@ def create_promo(request: PromoCreate, auth: dict = Depends(verify_bearer_token)
             INSERT INTO promos
             (name, description, promo_type, discount_value, min_purchase, max_discount,
              applicable_to, applicable_items, start_date, end_date,
-             usage_limit, per_user_limit, new_member_only, member_only, is_active, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             usage_limit, per_user_limit, new_member_only, member_only, is_stackable, is_active, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 request.name,
@@ -662,6 +711,7 @@ def create_promo(request: PromoCreate, auth: dict = Depends(verify_bearer_token)
                 request.per_user_limit,
                 1 if request.new_member_only else 0,
                 1 if request.member_only else 0,
+                1 if request.is_stackable else 0,
                 1 if request.is_active else 0,
                 datetime.now(),
             ),
@@ -710,6 +760,7 @@ def get_promo(promo_id: int, auth: dict = Depends(verify_bearer_token)):
         promo["is_active"] = bool(promo.get("is_active"))
         promo["new_member_only"] = bool(promo.get("new_member_only"))
         promo["member_only"] = bool(promo.get("member_only"))
+        promo["is_stackable"] = bool(promo.get("is_stackable", 1))
         if promo.get("applicable_items") and isinstance(promo["applicable_items"], str):
             try:
                 promo["applicable_items"] = json.loads(promo["applicable_items"])
@@ -771,7 +822,7 @@ def update_promo(promo_id: int, request: PromoUpdate, auth: dict = Depends(verif
                 update_fields.append(f"`{field}` = %s")
                 params.append(value)
 
-        for field in ["new_member_only", "member_only", "is_active"]:
+        for field in ["new_member_only", "member_only", "is_stackable", "is_active"]:
             value = getattr(request, field)
             if value is not None:
                 update_fields.append(f"`{field}` = %s")

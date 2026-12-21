@@ -23,6 +23,7 @@ scheduler = BackgroundScheduler(timezone=_tz) if _tz else BackgroundScheduler()
 SCHEDULE = [
     ("auto_checkout", 0, 1, "Tutup check-in terbuka hari sebelumnya"),
     ("auto_no_show", 0, 5, "Tandai booking kelas/PT lampau sebagai no-show"),
+    ("expire_class_waitlist", 0, 7, "Expire waitlist kelas yang sesinya sudah mulai"),
     ("auto_unfreeze", 0, 10, "Auto-unfreeze membership (frozen_until <= hari ini)"),
     ("expire_memberships", 0, 15, "Expire membership (tanggal lewat / visit habis)"),
     ("expire_class_passes", 0, 20, "Expire / complete class pass"),
@@ -57,6 +58,19 @@ def start_scheduler():
         replace_existing=True,
         coalesce=True,
         misfire_grace_time=3600,
+    )
+
+    # Kehadiran otomatis kelas/PT: tiap 5 menit (murah & idempotent — hanya booking hari ini
+    # yang masih 'booked' dan member sudah datang / sedang di gym)
+    scheduler.add_job(
+        JOBS["auto_attend"],
+        trigger=CronTrigger(minute="*/5"),
+        id="auto_attend",
+        name="Tandai hadir kelas/PT saat jendela kehadiran terbuka (member sudah datang / di gym)",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=240,
     )
 
     scheduler.start()
