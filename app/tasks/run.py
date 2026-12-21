@@ -25,6 +25,7 @@ from app.tasks.nightly_jobs import (
     job_resume_paused_subscriptions,
     job_expire_class_waitlist,
     job_auto_attend,
+    job_send_upcoming_reminders,
 )
 
 # Urutan penting: auto_attend sebelum no-show (booking yang sudah datang tidak jadi no-show);
@@ -43,6 +44,7 @@ JOBS = {
     "resume_subscriptions": job_resume_paused_subscriptions,
     "auto_renew": job_auto_renew_memberships,
     "expiry_reminders": job_send_expiry_reminders,
+    "upcoming_reminders": job_send_upcoming_reminders,
 }
 
 

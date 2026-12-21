@@ -4,7 +4,7 @@ Member Transactions Router - Member's transaction history + self-checkout
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, List
 
 import os
@@ -13,6 +13,8 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query, File, Form
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
+from app.services.notify import fmt_rp, fmt_when, notify, notify_staff
+from app.tasks.nightly_jobs import PENDING_TRANSACTION_TTL_HOURS
 from app.utils.image_convert import WEBP_EXT, ImageConvertError, convert_to_webp, validate_upload_type
 from app.middleware import verify_bearer_token, require_branch_id
 # Mesin harga bersama (single source of truth) — sama persis dengan checkout CMS
@@ -142,6 +144,15 @@ def member_checkout(
             auto_renew=request.auto_renew,
         )
         # Item activation (stock deduct, membership, class pass, PT) happens on CMS approval
+
+        deadline = datetime.now() + timedelta(hours=PENDING_TRANSACTION_TTL_HOURS)
+        notify(
+            cursor, buyer_user_id, ntype="billing", branch_id=branch_id,
+            title="Selesaikan pembayaran",
+            message=(f"Transaksi {transaction_code} sebesar {fmt_rp(pricing['grand_total'])} menunggu "
+                     f"pembayaran. Bayar dan kirim bukti sebelum {fmt_when(deadline)}."),
+            data={"target": "transaction", "transaction_id": transaction_id},
+        )
 
         conn.commit()
 
@@ -318,6 +329,19 @@ def submit_payment(
             WHERE id = %s AND payment_status = 'pending'
             """,
             (payment_proof_path, now, now, transaction_id),
+        )
+
+        # Kasir/admin cabang itu: ada pembayaran yang perlu diverifikasi
+        cursor.execute("SELECT name FROM users WHERE id = %s", (auth["user_id"],))
+        member_row = cursor.fetchone() or {}
+        notify_staff(
+            cursor, branch_id=transaction["branch_id"], permission="transaction.approve",
+            ntype="billing",
+            title="Pembayaran perlu diverifikasi",
+            message=(f"{member_row.get('name') or 'Member'} mengirim pembayaran "
+                     f"{transaction['transaction_code']} ({fmt_rp(transaction['grand_total'])}). "
+                     "Cek bukti lalu setujui atau tolak."),
+            data={"target": "transaction", "transaction_id": transaction_id},
         )
 
         conn.commit()

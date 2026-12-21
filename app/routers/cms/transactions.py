@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
+from app.services.notify import fmt_rp, notify
 from app.middleware import verify_bearer_token, verify_pin_token, check_permission, get_branch_id, require_branch_id, get_user_branch_scope
 from app.utils.helpers import verify_password
 from app.services.pt_service import cancel_pt_booking
@@ -1889,7 +1890,8 @@ def refund_transaction(
                 pt_ids + [now],
             )
             for b in cursor.fetchall():
-                if cancel_pt_booking(cursor, b["id"], reason=REFUND_BOOKING_REASON, refund=False):
+                if cancel_pt_booking(cursor, b["id"], reason=REFUND_BOOKING_REASON, refund=False,
+                                     cancelled_by="silent"):
                     cancelled_bookings["pt"] += 1
             # Baru setelah itu paket di-expire (refresh_package_status di helper
             # tidak boleh menimpa status expired ini).
@@ -1937,6 +1939,14 @@ def refund_transaction(
 
         # 5) Revert promo/voucher usage
         reverted_discounts = _revert_discount_usages(cursor, transaction_id)
+
+        notify(
+            cursor, transaction.get("user_id"), ntype="info", branch_id=transaction["branch_id"],
+            title="Refund diproses",
+            message=(f"Dana {fmt_rp(refund_amount)} untuk transaksi {transaction['transaction_code']} "
+                     "dikembalikan. Paket/item terkait sudah dinonaktifkan."),
+            data={"target": "transaction", "transaction_id": transaction_id},
+        )
 
         conn.commit()
     except HTTPException:
@@ -2323,6 +2333,13 @@ def approve_payment(
         _ensure_branch_access(cursor, auth, transaction["branch_id"])
 
         _complete_payment(cursor, transaction, auth["user_id"], "[APPROVED]", request.reason)
+        notify(
+            cursor, transaction.get("user_id"), ntype="success", branch_id=transaction["branch_id"],
+            title="Pembayaran disetujui",
+            message=(f"Pembayaran {transaction['transaction_code']} ({fmt_rp(transaction['grand_total'])}) "
+                     "sudah diverifikasi. Paket kamu sudah aktif."),
+            data={"target": "transaction", "transaction_id": transaction_id},
+        )
 
         conn.commit()
 
@@ -2382,6 +2399,12 @@ def reject_payment(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses sebelumnya (status bukan pending)"},
             )
+        notify(
+            cursor, locked.get("user_id"), ntype="error", branch_id=locked["branch_id"],
+            title="Pembayaran ditolak",
+            message=f"Pembayaran {locked['transaction_code']} ditolak: {reason_text}.",
+            data={"target": "transaction", "transaction_id": transaction_id},
+        )
 
         conn.commit()
 

@@ -73,6 +73,18 @@ def start_scheduler():
         misfire_grace_time=240,
     )
 
+    # Pengingat kotak masuk: kelas/PT 1 jam sebelum mulai, batas bayar 3 jam lagi
+    scheduler.add_job(
+        JOBS["upcoming_reminders"],
+        trigger=CronTrigger(minute="*/5"),
+        id="upcoming_reminders",
+        name="Pengingat kelas/PT & batas pembayaran (notifikasi)",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=240,
+    )
+
     scheduler.start()
     logger.info("Scheduler started with %d jobs", len(scheduler.get_jobs()))
 

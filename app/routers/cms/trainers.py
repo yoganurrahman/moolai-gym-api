@@ -215,7 +215,7 @@ def _prepare_trainer_deactivation(cursor, trainer_id: int, future_bookings: Opti
     """
     cursor.execute(
         """
-        SELECT id, member_pt_session_id, branch_id, booking_date, start_time, end_time
+        SELECT id, user_id, member_pt_session_id, branch_id, booking_date, start_time, end_time
         FROM pt_bookings
         WHERE trainer_id = %s AND status = 'booked'
           AND TIMESTAMP(booking_date, start_time) > NOW()

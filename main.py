@@ -20,7 +20,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Import routers
-from app.routers import health, auth, images
+from app.routers import health, auth, images, notifications
 from app.routers.cms import router as cms_router
 from app.routers.member import router as member_router
 from app.routers.trainer import router as trainer_router
@@ -117,6 +117,7 @@ def root():
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(images.router)
+app.include_router(notifications.router)
 app.include_router(cms_router)
 app.include_router(member_router)
 app.include_router(trainer_router)

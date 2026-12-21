@@ -753,7 +753,8 @@ def cancel_pt_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)
             )
 
         # Cancel (conditional) + refund + re-activate package if needed
-        if not svc_cancel_pt_booking(cursor, booking_id, reason="Dibatalkan member", refund=True):
+        if not svc_cancel_pt_booking(cursor, booking_id, reason="Dibatalkan member", refund=True,
+                                     cancelled_by="member"):
             conn.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

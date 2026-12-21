@@ -16,6 +16,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from app.db import get_db_connection
+from app.services.notify import fmt_when, notify, trainer_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +211,7 @@ def job_expire_pending_transactions() -> dict:
         )
         cursor.execute(
             f"""
-            SELECT id FROM transactions
+            SELECT id, user_id, branch_id, transaction_code FROM transactions
             WHERE payment_status = 'pending'
               AND (staff_id IS NOT NULL OR user_id IS NOT NULL)
               AND created_at < %s
@@ -220,7 +221,8 @@ def job_expire_pending_transactions() -> dict:
             """,
             (cutoff,),
         )
-        ids = [r["id"] for r in cursor.fetchall()]
+        rows = {r["id"]: r for r in cursor.fetchall()}
+        ids = list(rows)
         expired = 0
         now = datetime.now()
         for tid in ids:
@@ -246,7 +248,18 @@ def job_expire_pending_transactions() -> dict:
                     """,
                     (PENDING_EXPIRED_STATUS, PENDING_EXPIRED_NOTE, now, tid),
                 )
-            expired += cursor.rowcount
+            changed = cursor.rowcount
+            if changed:
+                row = rows[tid]
+                notify(
+                    cursor, row["user_id"], ntype="warning", branch_id=row["branch_id"],
+                    title="Transaksi kedaluwarsa",
+                    message=(f"Transaksi {row['transaction_code']} dibatalkan otomatis karena belum "
+                             f"dibayar dalam {PENDING_TRANSACTION_TTL_HOURS} jam. Silakan checkout ulang."),
+                    data={"target": "transaction", "transaction_id": tid},
+                    dedupe_key=f"trx_expired:{tid}",
+                )
+            expired += changed
         return {"expired": expired}
     return _run("job_expire_pending_transactions", _do)
 
@@ -366,3 +379,104 @@ def job_auto_attend() -> dict:
                 result["skipped"] += 1
         return result
     return _run("job_auto_attend", _do)
+
+
+# ─────────────────────────────────────────────
+# PENGINGAT (kotak masuk notifikasi) — tiap 5 menit
+# ─────────────────────────────────────────────
+REMINDER_LEAD_MINUTES = 60      # kelas / PT: 1 jam sebelum mulai
+PAYMENT_DUE_LEAD_HOURS = 3      # pembayaran pending: 3 jam sebelum kedaluwarsa
+
+
+def job_send_upcoming_reminders() -> dict:
+    """
+    - Kelas & sesi PT yang mulai dalam 60 menit ke depan → member (PT: + trainer).
+    - Transaksi pending belum dibayar yang kedaluwarsa dalam 3 jam → member.
+    Idempoten: dedupe_key per booking/transaksi (INSERT IGNORE).
+    """
+    def _do(cursor, conn):
+        now = datetime.now()
+        until = now + timedelta(minutes=REMINDER_LEAD_MINUTES)
+        sent = {"class": 0, "pt": 0, "payment": 0}
+
+        cursor.execute(
+            """
+            SELECT cb.id, cb.user_id, cb.class_date, cs.start_time, cs.branch_id, cs.room,
+                   ct.name AS class_name
+            FROM class_bookings cb
+            JOIN class_schedules cs ON cs.id = cb.schedule_id
+            JOIN class_types ct ON ct.id = cs.class_type_id
+            WHERE cb.status = 'booked'
+              AND TIMESTAMP(cb.class_date, cs.start_time) > %s
+              AND TIMESTAMP(cb.class_date, cs.start_time) <= %s
+            """,
+            (now, until),
+        )
+        for b in cursor.fetchall():
+            sent["class"] += notify(
+                cursor, b["user_id"], ntype="reminder", branch_id=b["branch_id"],
+                title=f"Kelas {b['class_name']} sebentar lagi",
+                message=(f"Kelas mulai {fmt_when(b['class_date'], b['start_time'])}"
+                         f"{' di ' + b['room'] if b.get('room') else ''}. "
+                         "Check-in bisa dari 30 menit sebelum kelas."),
+                data={"target": "class_booking", "booking_id": b["id"]},
+                dedupe_key=f"class_reminder:{b['id']}",
+            )
+
+        cursor.execute(
+            """
+            SELECT pb.id, pb.user_id, pb.trainer_id, pb.branch_id, pb.booking_date, pb.start_time,
+                   um.name AS member_name, ut.name AS trainer_name
+            FROM pt_bookings pb
+            LEFT JOIN users um ON um.id = pb.user_id
+            LEFT JOIN trainers t ON t.id = pb.trainer_id
+            LEFT JOIN users ut ON ut.id = t.user_id
+            WHERE pb.status = 'booked'
+              AND TIMESTAMP(pb.booking_date, pb.start_time) > %s
+              AND TIMESTAMP(pb.booking_date, pb.start_time) <= %s
+            """,
+            (now, until),
+        )
+        for b in cursor.fetchall():
+            when = fmt_when(b["booking_date"], b["start_time"])
+            data = {"target": "pt_booking", "booking_id": b["id"]}
+            sent["pt"] += notify(
+                cursor, b["user_id"], ntype="reminder", branch_id=b["branch_id"],
+                title="Sesi PT sebentar lagi",
+                message=f"Sesi PT bersama {b['trainer_name'] or 'trainer'} mulai {when}.",
+                data=data, dedupe_key=f"pt_reminder:{b['id']}",
+            )
+            sent["pt"] += notify(
+                cursor, trainer_user_id(cursor, b["trainer_id"]), ntype="reminder",
+                branch_id=b["branch_id"], title="Sesi PT berikutnya",
+                message=f"Sesi PT dengan {b['member_name'] or 'member'} mulai {when}.",
+                data=data, dedupe_key=f"pt_reminder:{b['id']}",
+            )
+
+        cols = _transaction_columns(cursor)
+        if "payment_submitted_at" in cols:
+            expire_from = now - timedelta(hours=PENDING_TRANSACTION_TTL_HOURS)
+            remind_from = expire_from + timedelta(hours=PAYMENT_DUE_LEAD_HOURS)
+            cursor.execute(
+                """
+                SELECT id, user_id, branch_id, transaction_code, grand_total, created_at
+                FROM transactions
+                WHERE payment_status = 'pending' AND user_id IS NOT NULL
+                  AND payment_submitted_at IS NULL
+                  AND (payment_proof IS NULL OR payment_proof = '')
+                  AND created_at > %s AND created_at <= %s
+                """,
+                (expire_from, remind_from),
+            )
+            for t in cursor.fetchall():
+                deadline = t["created_at"] + timedelta(hours=PENDING_TRANSACTION_TTL_HOURS)
+                sent["payment"] += notify(
+                    cursor, t["user_id"], ntype="billing", branch_id=t["branch_id"],
+                    title="Batas pembayaran segera habis",
+                    message=(f"Transaksi {t['transaction_code']} akan dibatalkan otomatis "
+                             f"{fmt_when(deadline)} bila belum dibayar."),
+                    data={"target": "transaction", "transaction_id": t["id"]},
+                    dedupe_key=f"trx_due:{t['id']}",
+                )
+        return sent
+    return _run("job_send_upcoming_reminders", _do)

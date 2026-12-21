@@ -469,7 +469,7 @@ def reassign_member_pt_trainer(
 
         cursor.execute(
             """
-            SELECT id, branch_id, booking_date, start_time, end_time FROM pt_bookings
+            SELECT id, user_id, branch_id, booking_date, start_time, end_time FROM pt_bookings
             WHERE member_pt_session_id = %s AND status = 'booked'
               AND TIMESTAMP(booking_date, start_time) > NOW()
             ORDER BY booking_date, start_time

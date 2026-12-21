@@ -17,6 +17,8 @@ from typing import Optional
 
 from fastapi import HTTPException, status
 
+from app.services.notify import fmt_when, notify, trainer_user_id
+
 ACTIVE_BOOKING_STATUSES = ("booked", "attended")
 
 
@@ -188,7 +190,9 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
                       requested_package_id: Optional[int], trainer_id: Optional[int],
                       notes: Optional[str] = None, enforce_advance_days: bool = True,
                       subject: str = "Kamu") -> dict:
-    """Create a PT booking + deduct one session atomically (caller commits)."""
+    """Create a PT booking + deduct one session atomically (caller commits).
+    subject "Kamu" = dibooking member sendiri → trainer diberi tahu;
+    selain itu (staff) → member & trainer diberi tahu."""
     start = datetime.strptime(start_time_str, "%H:%M").time()
     now = datetime.now()
 
@@ -281,6 +285,22 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
     )
     booking_id = cursor.lastrowid
 
+    when = fmt_when(booking_date, start)
+    data = {"target": "pt_booking", "booking_id": booking_id}
+    notify(
+        cursor, trainer_user_id(cursor, resolved_trainer_id), ntype="info", branch_id=branch_id,
+        title="Booking PT baru",
+        message=f"{member['name']} booking sesi PT {when}.",
+        data=data,
+    )
+    if subject != "Kamu":
+        notify(
+            cursor, user_id, ntype="success", branch_id=branch_id,
+            title="Sesi PT dibookingkan",
+            message=f"Sesi PT kamu dengan {trainer['name']} terjadwal {when}.",
+            data=data,
+        )
+
     return {
         "booking_id": booking_id,
         "member_pt_session_id": pkg["id"],
@@ -296,11 +316,19 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
     }
 
 
-def cancel_pt_booking(cursor, booking_id: int, *, reason: Optional[str] = None, refund: bool = True) -> bool:
-    """Cancel a `booked` booking (conditional) and refund its session. Returns False if not booked."""
+def cancel_pt_booking(cursor, booking_id: int, *, reason: Optional[str] = None, refund: bool = True,
+                      cancelled_by: str = "staff") -> bool:
+    """Cancel a `booked` booking (conditional) and refund its session. Returns False if not booked.
+    cancelled_by: 'member' → trainer diberi tahu; 'staff' → member & trainer;
+    'silent' → tanpa notifikasi (mis. bagian dari refund yang sudah memberi tahu)."""
     now = datetime.now()
     cursor.execute(
-        "SELECT id, member_pt_session_id FROM pt_bookings WHERE id = %s FOR UPDATE",
+        """
+        SELECT pb.id, pb.member_pt_session_id, pb.user_id, pb.trainer_id, pb.branch_id,
+               pb.booking_date, pb.start_time, u.name AS member_name
+        FROM pt_bookings pb LEFT JOIN users u ON u.id = pb.user_id
+        WHERE pb.id = %s FOR UPDATE
+        """,
         (booking_id,),
     )
     row = cursor.fetchone()
@@ -326,6 +354,26 @@ def cancel_pt_booking(cursor, booking_id: int, *, reason: Optional[str] = None, 
             (now, row["member_pt_session_id"]),
         )
     refresh_package_status(cursor, row["member_pt_session_id"])
+
+    if cancelled_by != "silent":
+        when = fmt_when(row["booking_date"], row["start_time"])
+        data = {"target": "pt_booking", "booking_id": booking_id}
+        notify(
+            cursor, trainer_user_id(cursor, row["trainer_id"]), ntype="warning",
+            branch_id=row["branch_id"], title="Sesi PT dibatalkan",
+            message=(f"Sesi PT {row['member_name'] or 'member'} {when} dibatalkan"
+                     f"{': ' + reason if reason else ''}."),
+            data=data,
+        )
+        if cancelled_by != "member":
+            notify(
+                cursor, row["user_id"], ntype="warning", branch_id=row["branch_id"],
+                title="Sesi PT dibatalkan",
+                message=(f"Sesi PT kamu {when} dibatalkan"
+                         f"{': ' + reason if reason else ''}."
+                         f"{' Sesi dikembalikan ke paket.' if refund else ''}"),
+                data=data,
+            )
     return True
 
 
@@ -387,5 +435,29 @@ def move_bookings_to_trainer(cursor, bookings: list, new_trainer_id: int) -> lis
         cursor.execute(
             "UPDATE pt_bookings SET trainer_id = %s, updated_at = %s WHERE id = %s AND status = 'booked'",
             (new_trainer_id, datetime.now(), b["id"]),
+        )
+    if bookings:
+        # Satu notifikasi per member + satu untuk trainer baru
+        cursor.execute(
+            "SELECT u.name FROM trainers t JOIN users u ON u.id = t.user_id WHERE t.id = %s",
+            (new_trainer_id,),
+        )
+        new_name = (cursor.fetchone() or {}).get("name") or "trainer baru"
+        by_member = {}
+        for b in bookings:
+            by_member.setdefault(b.get("user_id"), []).append(b)
+        for uid, items in by_member.items():
+            notify(
+                cursor, uid, ntype="info", branch_id=items[0].get("branch_id"),
+                title="Trainer PT diganti",
+                message=(f"{len(items)} sesi PT kamu mulai {fmt_when(items[0]['booking_date'], items[0]['start_time'])} "
+                         f"sekarang bersama {new_name}."),
+                data={"target": "pt_booking", "booking_id": items[0]["id"]},
+            )
+        notify(
+            cursor, trainer_user_id(cursor, new_trainer_id), ntype="info",
+            branch_id=bookings[0].get("branch_id"), title="Sesi PT dialihkan ke kamu",
+            message=f"{len(bookings)} sesi PT dari {len(by_member)} member dialihkan ke jadwalmu.",
+            data={"target": "pt_booking", "booking_id": bookings[0]["id"]},
         )
     return []

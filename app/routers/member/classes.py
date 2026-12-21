@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from pymysql.err import IntegrityError, OperationalError
 
 from app.db import get_db_connection
+from app.services.notify import fmt_when, notify
 from app.middleware import verify_bearer_token, get_branch_id
 
 logger = logging.getLogger(__name__)
@@ -233,10 +234,12 @@ def refund_booking_credit(cursor, booking: dict):
         )
 
 
-def cancel_and_refund_bookings(cursor, bookings, reason: str) -> int:
-    """Cancel (status booked only, guarded) and refund each booking. Returns count."""
+def cancel_and_refund_bookings(cursor, bookings, reason: str, notify_member: bool = True) -> int:
+    """Cancel (status booked only, guarded) and refund each booking. Returns count.
+    notify_member=True (dibatalkan gym/staff) → member dapat notifikasi in-app."""
     cancelled = 0
     now = datetime.now()
+    schedules = {}
     for b in bookings:
         cursor.execute(
             """
@@ -249,6 +252,27 @@ def cancel_and_refund_bookings(cursor, bookings, reason: str) -> int:
         if cursor.rowcount == 1:
             refund_booking_credit(cursor, b)
             cancelled += 1
+            if notify_member and b.get("user_id"):
+                sid = b.get("schedule_id")
+                if sid not in schedules:
+                    cursor.execute(
+                        """
+                        SELECT cs.branch_id, cs.start_time, ct.name AS class_name
+                        FROM class_schedules cs JOIN class_types ct ON ct.id = cs.class_type_id
+                        WHERE cs.id = %s
+                        """,
+                        (sid,),
+                    )
+                    schedules[sid] = cursor.fetchone() or {}
+                sc = schedules[sid]
+                notify(
+                    cursor, b["user_id"], ntype="warning", branch_id=sc.get("branch_id"),
+                    title="Kelas dibatalkan",
+                    message=(f"Booking {sc.get('class_name') or 'kelas'} "
+                             f"{fmt_when(b['class_date'], sc.get('start_time'))} dibatalkan"
+                             f"{': ' + reason if reason else ''}. Kredit kelas sudah dikembalikan."),
+                    data={"target": "class_booking", "booking_id": b["id"]},
+                )
     return cancelled
 
 
@@ -429,6 +453,16 @@ def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class
         """,
         (booking_id, now, now, user_id, schedule_id, class_date),
     )
+
+    if for_staff:
+        notify(
+            cursor, user_id, ntype="success", branch_id=schedule["branch_id"],
+            title="Kelas dibookingkan",
+            message=(f"Kamu terdaftar di kelas {schedule['class_name']} "
+                     f"{fmt_when(class_date, schedule['start_time'])}"
+                     f"{' · ' + schedule['room'] if schedule.get('room') else ''}. Sampai jumpa!"),
+            data={"target": "class_booking", "booking_id": booking_id},
+        )
 
     return {
         "booking_id": booking_id,
@@ -1283,7 +1317,8 @@ def cancel_booking(booking_id: int, auth: dict = Depends(verify_bearer_token)):
                         },
                     )
 
-                if cancel_and_refund_bookings(cursor, [booking], "Dibatalkan oleh member") != 1:
+                if cancel_and_refund_bookings(cursor, [booking], "Dibatalkan oleh member",
+                                              notify_member=False) != 1:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail={"error_code": "BOOKING_ALREADY_PROCESSED", "message": "Booking sudah diproses"},
