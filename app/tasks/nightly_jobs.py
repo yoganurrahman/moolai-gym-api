@@ -480,3 +480,15 @@ def job_send_upcoming_reminders() -> dict:
                 )
         return sent
     return _run("job_send_upcoming_reminders", _do)
+
+
+# ─────────────────────────────────────────────
+# RETENSI AUDIT LOG
+# ─────────────────────────────────────────────
+def job_purge_audit_logs() -> dict:
+    """Hapus audit log yang lebih lama dari AUDIT_RETENTION_DAYS (default 365 hari)."""
+    from app.utils.audit import purge_old_audit_logs
+
+    def _do(cursor, conn):
+        return {"purged": purge_old_audit_logs(cursor)}
+    return _run("job_purge_audit_logs", _do)

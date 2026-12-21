@@ -12,3 +12,4 @@ apscheduler>=3.10.0
 opencv-python-headless>=4.8.0
 numpy>=1.26.0
 Pillow>=10.0.0
+reportlab>=4.2.0

@@ -17,6 +17,7 @@ from app.middleware import (
 from app.utils.helpers import hash_password, verify_password
 from app.utils.otp import create_otp, verify_otp, OTPRateLimitError
 from app.utils.access import get_app_area
+from app.routers.legal import current_versions
 from app.utils.email import send_registration_otp_email, send_welcome_email, send_otp_email
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,11 @@ class VerifyRegisterRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=100)
     phone: Optional[str] = Field(None, max_length=20)
     default_branch_id: Optional[int] = None
+    # Wajib dicentang di layar registrasi; versi = dokumen yang dilihat user
+    accept_terms: bool = False
+    accept_disclaimer: bool = False
+    terms_version: Optional[str] = Field(None, max_length=20)
+    disclaimer_version: Optional[str] = Field(None, max_length=20)
 
 
 # ============== Endpoints ==============
@@ -214,6 +220,16 @@ def verify_registration(request: VerifyRegisterRequest):
                 },
             )
 
+        if not (request.accept_terms and request.accept_disclaimer):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error_code": "TERMS_NOT_ACCEPTED",
+                    "message": "Setujui Syarat & Ketentuan dan Disclaimer terlebih dahulu",
+                },
+            )
+        versions = current_versions(cursor)
+
         # Validate optional default branch before consuming the OTP
         if request.default_branch_id is not None:
             cursor.execute(
@@ -259,8 +275,9 @@ def verify_registration(request: VerifyRegisterRequest):
         # Insert user
         cursor.execute(
             """
-            INSERT INTO users (name, email, password, phone, role_id, default_branch_id, is_active, token_version, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO users (name, email, password, phone, role_id, default_branch_id, is_active, token_version, created_at,
+                               terms_accepted_at, terms_version, disclaimer_accepted_at, disclaimer_version)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 request.name,
@@ -272,6 +289,10 @@ def verify_registration(request: VerifyRegisterRequest):
                 1,  # is_active
                 1,  # token_version
                 datetime.now(),
+                datetime.now(),
+                request.terms_version or versions["terms"],
+                datetime.now(),
+                request.disclaimer_version or versions["disclaimer"],
             ),
         )
         user_id = cursor.lastrowid

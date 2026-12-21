@@ -9,11 +9,12 @@ from typing import Optional, List
 
 import os
 
-from fastapi import APIRouter, HTTPException, status, Depends, Query, File, Form, UploadFile
+from fastapi import APIRouter, HTTPException, status, Depends, Query, File, Form, UploadFile, Response
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.services.notify import fmt_rp, fmt_when, notify, notify_staff
+from app.services.invoice_pdf import invoice_filename, load_invoice_data, render_invoice_pdf
 from app.tasks.nightly_jobs import PENDING_TRANSACTION_TTL_HOURS
 from app.utils.image_convert import WEBP_EXT, ImageConvertError, convert_to_webp, validate_upload_type
 from app.middleware import verify_bearer_token, require_branch_id
@@ -27,6 +28,7 @@ from app.routers.cms.transactions import (
     set_read_committed,
     count_pending_reservations,
     FAILURE_CANCELLED,
+    ITEM_IMAGE_SQL,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,7 +142,8 @@ def member_checkout(
             buyer_user_id=buyer_user_id,
             staff_id=None,  # no staff for self-checkout
             payment_method=request.payment_method,
-            notes=f"Self-checkout (auto_renew={request.auto_renew})" if request.auto_renew else "Self-checkout",
+            # Checkout member dikenali dari staff_id NULL; notes hanya untuk catatan manusia
+            notes=None,
             auto_renew=request.auto_renew,
         )
         # Item activation (stock deduct, membership, class pass, PT) happens on CMS approval
@@ -214,10 +217,10 @@ def cancel_my_transaction(
             """
             UPDATE transactions
             SET payment_status = 'failed', failure_type = %s, failure_reason = %s, failed_at = %s,
-                updated_at = %s, notes = CONCAT(IFNULL(notes, ''), %s)
+                failed_by = %s, updated_at = %s
             WHERE id = %s AND user_id = %s AND payment_status = 'pending'
             """,
-            (FAILURE_CANCELLED, reason_text, now, now, f"\n[CANCELLED] {reason_text}", transaction_id, auth["user_id"]),
+            (FAILURE_CANCELLED, reason_text, now, auth["user_id"], now, transaction_id, auth["user_id"]),
         )
         if cursor.rowcount != 1:
             raise HTTPException(
@@ -584,7 +587,11 @@ def get_my_transactions(
                    t.payment_method, t.payment_status, t.payment_proof, t.payment_submitted_at,
                    t.failure_type, t.failure_reason, t.failed_at,
                    t.paid_at, t.created_at,
-                   b.name as branch_name, b.code as branch_code
+                   b.name as branch_name, b.code as branch_code,
+                   (SELECT ti.item_name FROM transaction_items ti
+                    WHERE ti.transaction_id = t.id ORDER BY ti.id LIMIT 1) AS first_item_name,
+                   (SELECT COUNT(*) FROM transaction_items ti
+                    WHERE ti.transaction_id = t.id) AS item_count
             FROM transactions t
             LEFT JOIN branches b ON t.branch_id = b.id
             WHERE t.user_id = %s
@@ -622,6 +629,28 @@ def get_my_transactions(
         conn.close()
 
 
+@router.get("/{transaction_id}/invoice")
+def download_invoice(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Invoice PDF transaksi milik member."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        trx = load_invoice_data(cursor, transaction_id)
+    finally:
+        cursor.close()
+        conn.close()
+    if not trx or trx["user_id"] != auth["user_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "TRANSACTION_NOT_FOUND", "message": "Transaksi tidak ditemukan"},
+        )
+    return Response(
+        content=render_invoice_pdf(trx),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{invoice_filename(trx)}"'},
+    )
+
+
 @router.get("/{transaction_id}")
 def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
     """Get transaction detail"""
@@ -653,39 +682,13 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
 
         # Get items
         cursor.execute(
-            """
+            f"""
             SELECT ti.item_type, ti.item_id, ti.item_name, ti.item_description, ti.quantity,
                    ti.unit_price, ti.discount_type, ti.discount_value, ti.discount_amount, ti.subtotal,
                    ti.trx_discount_amount, ti.promo_discount_amount, ti.voucher_discount_amount,
                    ti.net_amount, ti.discount_breakdown,
                    JSON_UNQUOTE(JSON_EXTRACT(ti.metadata, '$.trainer_id')) AS trainer_id,
-                   -- Gambar untuk kartu item: produk → foto produk, paket kelas → foto
-                   -- jenis kelas, paket PT → foto trainer; membership tanpa gambar.
-                   CASE ti.item_type
-                     WHEN 'product' THEN COALESCE(
-                       (SELECT i.file_path FROM images i
-                        WHERE i.category = 'product' AND i.reference_id = ti.item_id AND i.is_active = 1
-                        ORDER BY i.sort_order, i.id LIMIT 1),
-                       (SELECT p.image FROM products p WHERE p.id = ti.item_id))
-                     WHEN 'rental' THEN
-                       (SELECT i.file_path FROM images i
-                        WHERE i.category = 'product' AND i.reference_id = ti.item_id AND i.is_active = 1
-                        ORDER BY i.sort_order, i.id LIMIT 1)
-                     WHEN 'class_pass' THEN
-                       (SELECT i.file_path FROM class_packages cp
-                        JOIN images i ON i.category = 'class' AND i.reference_id = cp.class_type_id
-                                     AND i.is_active = 1
-                        WHERE cp.id = ti.item_id
-                        ORDER BY i.sort_order, i.id LIMIT 1)
-                     WHEN 'pt_package' THEN
-                       (SELECT i.file_path FROM pt_packages pp
-                        JOIN images i ON i.category = 'pt' AND i.is_active = 1
-                                     AND i.reference_id = COALESCE(
-                                       JSON_UNQUOTE(JSON_EXTRACT(ti.metadata, '$.trainer_id')),
-                                       pp.trainer_id)
-                        WHERE pp.id = ti.item_id
-                        ORDER BY i.sort_order, i.id LIMIT 1)
-                   END AS image
+                   {ITEM_IMAGE_SQL}
             FROM transaction_items ti
             WHERE ti.transaction_id = %s
             """,

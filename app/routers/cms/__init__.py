@@ -9,7 +9,7 @@ router = APIRouter(prefix="/api/cms", dependencies=[Depends(require_cms_access)]
 from . import (
     users, roles, permissions, packages, products,
     memberships, checkins, classes, trainers, pt,
-    transactions, subscriptions, reports, branches, settings, promos, face
+    transactions, subscriptions, reports, branches, settings, promos, face, audit
 )
 
 router.include_router(branches.router)
@@ -29,3 +29,4 @@ router.include_router(reports.router)
 router.include_router(settings.router)
 router.include_router(promos.router)
 router.include_router(face.router)
+router.include_router(audit.router)

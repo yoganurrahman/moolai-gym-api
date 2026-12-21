@@ -20,7 +20,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Import routers
-from app.routers import health, auth, images, notifications
+from app.routers import health, auth, images, notifications, legal
+from app.utils.audit import AuditMiddleware
 from app.routers.cms import router as cms_router
 from app.routers.member import router as member_router
 from app.routers.trainer import router as trainer_router
@@ -53,6 +54,8 @@ app = FastAPI(
 )
 
 # CORS Middleware
+# Audit log semua request yang mengubah data + kejadian login (app/utils/audit.py)
+app.add_middleware(AuditMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -118,6 +121,7 @@ app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(images.router)
 app.include_router(notifications.router)
+app.include_router(legal.router)
 app.include_router(cms_router)
 app.include_router(member_router)
 app.include_router(trainer_router)

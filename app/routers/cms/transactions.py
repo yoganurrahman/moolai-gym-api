@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, date, timedelta
 from typing import Optional, List
 
-from fastapi import APIRouter, HTTPException, status, Depends, Query
+from fastapi import APIRouter, HTTPException, status, Depends, Query, Response
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
@@ -17,6 +17,7 @@ from app.services.notify import fmt_rp, notify
 from app.middleware import verify_bearer_token, verify_pin_token, check_permission, get_branch_id, require_branch_id, get_user_branch_scope
 from app.utils.helpers import verify_password
 from app.services.pt_service import cancel_pt_booking
+from app.services.invoice_pdf import invoice_filename, load_invoice_data, render_invoice_pdf
 
 logger = logging.getLogger(__name__)
 
@@ -668,6 +669,38 @@ def load_tax_settings(cursor):
     }
 
 
+# Kolom `image` untuk kartu item transaksi (alias tabel item: ti):
+# produk → foto produk, paket kelas → foto jenis kelas, paket PT → foto
+# trainer; membership tanpa gambar.
+ITEM_IMAGE_SQL = """
+CASE ti.item_type
+  WHEN 'product' THEN COALESCE(
+    (SELECT i.file_path FROM images i
+     WHERE i.category = 'product' AND i.reference_id = ti.item_id AND i.is_active = 1
+     ORDER BY i.sort_order, i.id LIMIT 1),
+    (SELECT p.image FROM products p WHERE p.id = ti.item_id))
+  WHEN 'rental' THEN
+    (SELECT i.file_path FROM images i
+     WHERE i.category = 'product' AND i.reference_id = ti.item_id AND i.is_active = 1
+     ORDER BY i.sort_order, i.id LIMIT 1)
+  WHEN 'class_pass' THEN
+    (SELECT i.file_path FROM class_packages cp
+     JOIN images i ON i.category = 'class' AND i.reference_id = cp.class_type_id
+                  AND i.is_active = 1
+     WHERE cp.id = ti.item_id
+     ORDER BY i.sort_order, i.id LIMIT 1)
+  WHEN 'pt_package' THEN
+    (SELECT i.file_path FROM pt_packages pp
+     JOIN images i ON i.category = 'pt' AND i.is_active = 1
+                  AND i.reference_id = COALESCE(
+                    JSON_UNQUOTE(JSON_EXTRACT(ti.metadata, '$.trainer_id')),
+                    pp.trainer_id)
+     WHERE pp.id = ti.item_id
+     ORDER BY i.sort_order, i.id LIMIT 1)
+END AS image
+"""
+
+
 def reserved_stock(cursor, branch_id: int, product_id: int, exclude_transaction_id: int = None) -> int:
     """Qty produk yang sudah direservasi transaksi PENDING (belum dipotong dari
     stok karena stok baru dipotong saat approve) di cabang yang sama."""
@@ -1132,7 +1165,7 @@ def checkout(
         if is_cash:
             # Tunai di kasir: langsung lunas lewat jalur yang sama dengan approve-payment
             transaction = _lock_pending_transaction(cursor, transaction_id)
-            _complete_payment(cursor, transaction, auth["user_id"], "[PAID-CASH]", "Tunai di kasir")
+            _complete_payment(cursor, transaction, auth["user_id"])
             conn.commit()
             data.update({"payment_status": "paid", "paid_amount": pricing["grand_total"], "approved_by": auth["user_id"]})
             return {
@@ -1238,6 +1271,33 @@ def get_my_transaction_history(
         conn.close()
 
 
+@router.get("/{transaction_id}/invoice")
+def download_transaction_invoice(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Invoice PDF transaksi (A4). Pemilik transaksi atau staff dengan
+    transaction.view di cabangnya."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        trx = load_invoice_data(cursor, transaction_id)
+        if not trx:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "TRANSACTION_NOT_FOUND", "message": "Transaksi tidak ditemukan"},
+            )
+        if trx["user_id"] != auth["user_id"]:
+            check_permission(auth, "transaction.view")
+            _ensure_branch_access(cursor, auth, trx["branch_id"])
+    finally:
+        cursor.close()
+        conn.close()
+    pdf = render_invoice_pdf(trx)
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{invoice_filename(trx)}"'},
+    )
+
+
 @router.get("/{transaction_id}")
 def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
     """Get transaction detail"""
@@ -1249,10 +1309,16 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
         cursor.execute(
             """
             SELECT t.*, b.name as branch_name, b.code as branch_code,
-                   approver.name as approved_by_name
+                   approver.name as approved_by_name,
+                   refunder.name as refunded_by_name,
+                   failer.name as failed_by_name,
+                   cashier.name as staff_name
             FROM transactions t
             LEFT JOIN branches b ON t.branch_id = b.id
             LEFT JOIN users approver ON t.approved_by = approver.id
+            LEFT JOIN users refunder ON t.refunded_by = refunder.id
+            LEFT JOIN users failer ON t.failed_by = failer.id
+            LEFT JOIN users cashier ON t.staff_id = cashier.id
             WHERE t.id = %s
             """,
             (transaction_id,),
@@ -1273,7 +1339,12 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
 
         # Get items
         cursor.execute(
-            "SELECT * FROM transaction_items WHERE transaction_id = %s",
+            f"""
+            SELECT ti.*, {ITEM_IMAGE_SQL},
+                   (SELECT u.name FROM trainers tr JOIN users u ON u.id = tr.user_id
+                    WHERE tr.id = JSON_UNQUOTE(JSON_EXTRACT(ti.metadata, '$.trainer_id'))) AS trainer_name
+            FROM transaction_items ti WHERE ti.transaction_id = %s ORDER BY ti.id
+            """,
             (transaction_id,),
         )
         transaction["items"] = cursor.fetchall()
@@ -1783,13 +1854,10 @@ def refund_transaction(
             """
             UPDATE transactions
             SET payment_status = 'refunded', refund_amount = %s, refunded_at = %s, refunded_by = %s,
-                notes = CONCAT(IFNULL(notes, ''), %s), updated_at = %s
+                refund_reason = %s, updated_at = %s
             WHERE id = %s AND payment_status = 'paid'
             """,
-            (
-                refund_amount, now, auth["user_id"],
-                f"\n[REFUND] {_fmt_rp(refund_amount)} - {reason}", now, transaction_id,
-            ),
+            (refund_amount, now, auth["user_id"], (reason or "")[:255] or None, now, transaction_id),
         )
         if cursor.rowcount != 1:
             raise HTTPException(
@@ -2048,7 +2116,6 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
     target_user_id = transaction["user_id"]
     transaction_id = transaction["id"]
     now = datetime.now()
-    notes_auto_renew = "auto_renew=True" in (transaction.get("notes") or "")
 
     if target_user_id and any(i["item_type"] in PACKAGE_ITEM_TYPES for i in items):
         # Serialisasi aktivasi per member (hitung tanggal mulai membership berurutan)
@@ -2105,7 +2172,7 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
             class_remaining = int(details["class_quota"]) * qty if details.get("class_quota") else None
             # auto_renew: dari metadata item (member checkout / job auto-renew domain F)
             # atau transaksi lama yang hanya menyimpannya di notes.
-            auto_renew = 1 if (metadata.get("auto_renew") or notes_auto_renew) else 0
+            auto_renew = 1 if metadata.get("auto_renew") else 0
 
             membership_code = f"MBR-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
             cursor.execute(
@@ -2275,7 +2342,7 @@ def _lock_pending_transaction(cursor, transaction_id: int):
     return transaction
 
 
-def _complete_payment(cursor, transaction: dict, staff_user_id: int, label: str, reason: Optional[str] = None) -> None:
+def _complete_payment(cursor, transaction: dict, staff_user_id: int) -> None:
     """Jalur tunggal pelunasan transaksi pending (dipakai approve-payment dan
     checkout POS tunai): aktifkan item + potong stok cabang transaksi, catat
     pemakaian promo/voucher, lalu tandai 'paid' (guarded). Baris transaksi harus
@@ -2292,12 +2359,11 @@ def _complete_payment(cursor, transaction: dict, staff_user_id: int, label: str,
         """
         UPDATE transactions
         SET payment_status = 'paid', paid_amount = grand_total, paid_at = %s,
-            approved_by = %s, approved_at = %s, updated_at = %s,
-            notes = CONCAT(IFNULL(notes, ''), %s)
+            approved_by = %s, approved_at = %s, updated_at = %s
         WHERE id = %s AND payment_status = 'pending'
         """,
-        (now, staff_user_id, now, now,
-         f"\n{label} by staff #{staff_user_id}" + (f" - {reason}" if reason else ""), transaction_id),
+        # Pelaku cukup di approved_by (catatan tetap milik kasir/pelanggan)
+        (now, staff_user_id, now, now, transaction_id),
     )
     if cursor.rowcount != 1:
         raise HTTPException(
@@ -2332,7 +2398,7 @@ def approve_payment(
         transaction = _lock_pending_transaction(cursor, transaction_id)
         _ensure_branch_access(cursor, auth, transaction["branch_id"])
 
-        _complete_payment(cursor, transaction, auth["user_id"], "[APPROVED]", request.reason)
+        _complete_payment(cursor, transaction, auth["user_id"])
         notify(
             cursor, transaction.get("user_id"), ntype="success", branch_id=transaction["branch_id"],
             title="Pembayaran disetujui",
@@ -2388,11 +2454,10 @@ def reject_payment(
             """
             UPDATE transactions
             SET payment_status = 'failed', failure_type = %s, failure_reason = %s, failed_at = %s,
-                updated_at = %s,
-                notes = CONCAT(IFNULL(notes, ''), %s)
+                failed_by = %s, updated_at = %s
             WHERE id = %s AND payment_status = 'pending'
             """,
-            (FAILURE_REJECTED, reason_text, now, now, f"\n[REJECTED] by staff #{auth['user_id']} - {reason_text}", transaction_id),
+            (FAILURE_REJECTED, reason_text, now, auth["user_id"], now, transaction_id),
         )
         if cursor.rowcount != 1:
             raise HTTPException(
