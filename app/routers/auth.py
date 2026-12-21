@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, EmailStr, Field
 
+from app.services.points import apply_referral_code, load_points_settings
 from app.db import get_db_connection
 from app.middleware import (
     create_access_token,
@@ -122,9 +123,40 @@ class VerifyRegisterRequest(BaseModel):
     accept_disclaimer: bool = False
     terms_version: Optional[str] = Field(None, max_length=20)
     disclaimer_version: Optional[str] = Field(None, max_length=20)
+    referral_code: Optional[str] = Field(None, max_length=16)  # kode teman (opsional)
 
 
 # ============== Endpoints ==============
+
+@router.get("/referral/{code}")
+def check_referral_code(code: str):
+    """Cek kode referral saat registrasi (publik): valid → nama depan pengajak."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        s = load_points_settings(cursor)
+        cursor.execute(
+            "SELECT name FROM users WHERE referral_code = %s AND IFNULL(is_active, 1) = 1",
+            ((code or "").strip().upper(),),
+        )
+        row = cursor.fetchone()
+        if not s["referral_enabled"] or not row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "REFERRAL_CODE_INVALID", "message": "Kode referral tidak ditemukan"},
+            )
+        return {
+            "success": True,
+            "data": {
+                "referrer_name": (row["name"] or "").split(" ")[0],
+                "referee_points": s["referral_referee_points"],
+                "min_purchase": s["referral_min_purchase"],
+            },
+        }
+    finally:
+        cursor.close()
+        conn.close()
+
 
 @router.post("/register/request-otp")
 def request_registration_otp(request: RequestOTPRequest):
@@ -230,6 +262,17 @@ def verify_registration(request: VerifyRegisterRequest):
             )
         versions = current_versions(cursor)
 
+        referral_code = (request.referral_code or "").strip().upper()
+        if referral_code:
+            cursor.execute(
+                "SELECT id FROM users WHERE referral_code = %s AND IFNULL(is_active, 1) = 1", (referral_code,)
+            )
+            if not cursor.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "REFERRAL_CODE_INVALID", "message": "Kode referral tidak ditemukan"},
+                )
+
         # Validate optional default branch before consuming the OTP
         if request.default_branch_id is not None:
             cursor.execute(
@@ -296,6 +339,8 @@ def verify_registration(request: VerifyRegisterRequest):
             ),
         )
         user_id = cursor.lastrowid
+        if referral_code and load_points_settings(cursor)["referral_enabled"]:
+            apply_referral_code(cursor, user_id, referral_code)
         conn.commit()
 
         # Send welcome email (non-blocking, don't fail if email fails)

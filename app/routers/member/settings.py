@@ -93,3 +93,25 @@ def get_checkin_settings(
     finally:
         cursor.close()
         conn.close()
+
+
+@router.get("/payment-options")
+def get_payment_options(all: bool = False, auth: dict = Depends(verify_bearer_token)):
+    """Metode bayar aktif untuk checkout member (Settings → Keuangan di CMS).
+    all=true → semua metode (untuk label riwayat transaksi lama)."""
+    from app.routers.cms.finance import payment_options_rows
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        rows = payment_options_rows(cursor, None if all else "member")
+        return {
+            "success": True,
+            "data": [
+                {k: r[k] for k in ("code", "name", "icon", "instructions", "is_active", "show_member")}
+                for r in rows
+            ],
+        }
+    finally:
+        cursor.close()
+        conn.close()

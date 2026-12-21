@@ -72,6 +72,9 @@ def list_users(
     role_id: Optional[int] = Query(None),
     role_ids: Optional[str] = Query(None, description="Comma-separated role IDs, e.g. 1,2,5"),
     is_active: Optional[bool] = Query(None),
+    has_points: Optional[bool] = Query(None, description="true = hanya yang punya saldo poin"),
+    home_branch_id: Optional[int] = Query(None, description="Filter cabang utama (default_branch_id)"),
+    sort: str = Query("newest", pattern=r"^(newest|oldest|name_asc|name_desc|points_desc|points_asc)$"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     auth: dict = Depends(verify_bearer_token),
@@ -88,6 +91,7 @@ def list_users(
         # Build query
         query = """
             SELECT u.id, u.name, u.email, u.phone, u.is_active, u.default_branch_id, u.created_at,
+                   u.points_balance,
                    r.id as role_id, r.name as role_name,
                    b.name as default_branch_name, b.code as default_branch_code
             FROM users u
@@ -129,13 +133,32 @@ def list_users(
             params.append(1 if is_active else 0)
             count_params.append(1 if is_active else 0)
 
+        if home_branch_id is not None:
+            query += " AND u.default_branch_id = %s"
+            count_query += " AND u.default_branch_id = %s"
+            params.append(home_branch_id)
+            count_params.append(home_branch_id)
+
+        if has_points is not None:
+            points_filter = " AND u.points_balance > 0" if has_points else " AND u.points_balance = 0"
+            query += points_filter
+            count_query += points_filter
+
         # Get total count
         cursor.execute(count_query, count_params)
         total = cursor.fetchone()["total"]
 
         # Add pagination
         offset = (page - 1) * limit
-        query += " ORDER BY u.created_at DESC LIMIT %s OFFSET %s"
+        order_by = {
+            "newest": "u.created_at DESC, u.id DESC",
+            "oldest": "u.created_at ASC, u.id ASC",
+            "name_asc": "u.name ASC",
+            "name_desc": "u.name DESC",
+            "points_desc": "u.points_balance DESC, u.name ASC",
+            "points_asc": "u.points_balance ASC, u.name ASC",
+        }[sort]
+        query += f" ORDER BY {order_by} LIMIT %s OFFSET %s"
         params.extend([limit, offset])
 
         cursor.execute(query, params)

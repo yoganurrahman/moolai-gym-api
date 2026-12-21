@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission, require_branch_id
-from app.tasks.membership_ops import compute_unfreeze_days, unfreeze_membership_row
+from app.tasks.membership_ops import compute_unfreeze_days, set_auto_renew, unfreeze_membership_row
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +226,7 @@ def get_all_memberships(
         cursor.execute(
             f"""
             SELECT mm.*, mp.name as package_name, mp.package_type, mp.price,
-                   mp.include_classes, mp.class_quota,
+                   mp.include_classes, mp.class_quota, mp.duration_days,
                    u.name as member_name, u.email as member_email, u.phone as member_phone,
                    (SELECT COUNT(*) FROM class_bookings cb
                     WHERE cb.membership_id = mm.id
@@ -362,6 +362,39 @@ def create_membership(auth: dict = Depends(verify_bearer_token)):
             "redirect": "/api/cms/transactions/checkout",
         },
     )
+
+
+class AutoRenewRequest(BaseModel):
+    enabled: bool
+
+
+@router.put("/{membership_id}/auto-renew")
+def update_auto_renew(membership_id: int, request: AutoRenewRequest, auth: dict = Depends(verify_bearer_token)):
+    """Staff menyalakan / mematikan perpanjangan otomatis membership member."""
+    check_permission(auth, "member.update")
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        data = set_auto_renew(cursor, membership_id, request.enabled)
+        conn.commit()
+        return {
+            "success": True,
+            "message": "Auto renew dinyalakan" if request.enabled else "Auto renew dimatikan",
+            "data": data,
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error updating auto renew: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "AUTO_RENEW_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
 
 
 @router.post("/{membership_id}/freeze")

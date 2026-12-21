@@ -8,8 +8,9 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
+from app.services import finance
 from app.db import get_db_connection
-from app.middleware import verify_bearer_token, check_permission, get_branch_id, require_branch_id
+from app.middleware import verify_bearer_token, check_permission, get_branch_id, has_permission, require_branch_id
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,9 @@ class ProductUpdate(BaseModel):
 class StockAdjustmentRequest(BaseModel):
     quantity: int = Field(..., description="Positive for add, negative for subtract")
     reason: str = Field(..., min_length=1)
+    # Pembelian stok dibayar dari akun kas / bank (opsional, hanya stok masuk)
+    fin_account_id: Optional[int] = None
+    fin_amount: Optional[float] = Field(None, ge=0)
 
 
 class CategoryCreate(BaseModel):
@@ -488,6 +492,9 @@ def update_product(
             f"UPDATE products SET {', '.join(update_fields)} WHERE id = %s",
             params,
         )
+        # Harga modal / jenis sewa berubah → nilai persediaan & HPP dihitung ulang
+        if request.cost_price is not None or request.is_rental is not None:
+            finance.safe_sync(cursor, finance.sync_product_inventory, product_id)
         conn.commit()
 
         return {
@@ -610,12 +617,28 @@ def adjust_stock(
                 (branch_id, product_id, new_stock, 5),
             )
 
+        # Pembelian dibayar dari akun → kas keluar tercatat di Keuangan
+        paid_account = request.fin_account_id if request.quantity > 0 and request.fin_amount else None
+        if paid_account:
+            if not (has_permission(auth, "finance.manage") or has_permission(auth, "finance.petty_cash")):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error_code": "PERMISSION_DENIED", "message": "Tidak boleh mencatat pembayaran stok"},
+                )
+            cursor.execute("SELECT id FROM fin_accounts WHERE id = %s AND is_active = 1", (paid_account,))
+            if not cursor.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "ACCOUNT_UNAVAILABLE", "message": "Akun kas / bank tidak ditemukan"},
+                )
+
         # Log with branch_id
         cursor.execute(
             """
             INSERT INTO product_stock_logs
-            (branch_id, product_id, type, quantity, stock_before, stock_after, reference_type, notes, created_by, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            (branch_id, product_id, type, quantity, stock_before, stock_after, reference_type, notes, created_by,
+             created_at, fin_account_id, fin_amount)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 branch_id,
@@ -628,8 +651,11 @@ def adjust_stock(
                 request.reason,
                 auth["user_id"],
                 datetime.now(),
+                paid_account,
+                request.fin_amount if paid_account else None,
             ),
         )
+        finance.safe_sync(cursor, finance.sync_stock_log, cursor.lastrowid)
         conn.commit()
 
         return {

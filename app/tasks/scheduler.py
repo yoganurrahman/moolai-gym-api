@@ -34,6 +34,9 @@ SCHEDULE = [
     ("resume_subscriptions", 0, 30, "Resume subscription yang selesai pause"),
     ("auto_renew", 0, 40, "Auto-renew membership -> transaksi pending"),
     ("expiry_reminders", 8, 0, "Reminder membership H-7 / H-3"),
+    ("expire_points", 0, 45, "Hanguskan poin yang lewat masa berlaku"),
+    ("release_referrals", 0, 50, "Cairkan hadiah referral yang lewat masa tahan"),
+    ("points_expiry_reminders", 8, 5, "Pengingat poin akan hangus (H-30)"),
     ("purge_audit_logs", 2, 0, "Hapus audit log lebih lama dari masa simpan"),
 ]
 

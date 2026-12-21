@@ -70,3 +70,39 @@ def unfreeze_membership_row(cursor, membership: dict, today: date) -> dict:
         shifted = cursor.rowcount
 
     return {"updated": True, "frozen_days": frozen_days, "new_end_date": new_end, "shifted": shifted}
+
+
+AUTO_RENEW_MIN_DAYS = 7  # paket harian / visit tidak bisa auto-renew
+
+
+def set_auto_renew(cursor, membership_id: int, enabled: bool, user_id: int = None) -> dict:
+    """Nyalakan / matikan auto-renew membership. user_id → hanya milik user itu
+    (endpoint member). Hanya membership aktif / frozen berbasis durasi ≥ 7 hari.
+    Tagihan perpanjangan yang sudah terbit tidak dibatalkan otomatis."""
+    from fastapi import HTTPException
+
+    def fail(code, msg, http=400):
+        return HTTPException(status_code=http, detail={"error_code": code, "message": msg})
+
+    sql = (
+        "SELECT mm.id, mm.user_id, mm.status, mm.end_date, mm.auto_renew, mp.duration_days, mp.name AS package_name "
+        "FROM member_memberships mm JOIN membership_packages mp ON mp.id = mm.package_id WHERE mm.id = %s"
+    )
+    params = [membership_id]
+    if user_id is not None:
+        sql += " AND mm.user_id = %s"
+        params.append(user_id)
+    cursor.execute(sql + " FOR UPDATE", params)
+    m = cursor.fetchone()
+    if not m:
+        raise fail("MEMBERSHIP_NOT_FOUND", "Membership tidak ditemukan", 404)
+    if m["status"] not in ("active", "frozen"):
+        raise fail("MEMBERSHIP_NOT_ACTIVE", "Auto renew hanya untuk membership yang masih aktif")
+    if not m["end_date"] or (m["duration_days"] or 0) < AUTO_RENEW_MIN_DAYS:
+        raise fail("AUTO_RENEW_NOT_SUPPORTED", "Paket ini tidak mendukung perpanjangan otomatis")
+    cursor.execute(
+        "UPDATE member_memberships SET auto_renew = %s, updated_at = %s WHERE id = %s",
+        (1 if enabled else 0, datetime.now(), membership_id),
+    )
+    return {"membership_id": membership_id, "auto_renew": enabled, "package_name": m["package_name"],
+            "end_date": m["end_date"].isoformat()}

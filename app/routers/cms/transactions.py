@@ -12,6 +12,9 @@ from typing import Optional, List
 from fastapi import APIRouter, HTTPException, status, Depends, Query, Response
 from pydantic import BaseModel, Field
 
+from app.services.transaction_code import next_transaction_code
+from app.services import finance
+from app.services.points import quote_points, on_payment_completed as points_on_payment_completed, on_refund as points_on_refund
 from app.db import get_db_connection
 from app.services.notify import fmt_rp, notify
 from app.middleware import verify_bearer_token, verify_pin_token, check_permission, get_branch_id, require_branch_id, get_user_branch_scope
@@ -37,7 +40,7 @@ class TransactionItem(BaseModel):
 
 class CheckoutRequest(BaseModel):
     items: List[TransactionItem]
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet|other)$")
+    payment_method: str = Field(..., pattern=r"^[a-z0-9_]{2,30}$")  # kode payment_options
     user_id: Optional[int] = None  # Member ID (CMS staff checkout for registered member)
     customer_name: Optional[str] = None  # For walk-in customer
     customer_phone: Optional[str] = None
@@ -46,6 +49,7 @@ class CheckoutRequest(BaseModel):
     discount_value: Optional[float] = Field(None, ge=0)
     promo_ids: Optional[List[int]] = None
     voucher_codes: Optional[List[str]] = None
+    use_points: bool = False  # pakai poin member (maks. sesuai pengaturan)
     notes: Optional[str] = None
     # Wajib untuk payment_method == 'cash' (PIN kasir sendiri): transaksi tunai di
     # kasir langsung lunas & item langsung aktif. Non-tunai tetap pending (approve).
@@ -108,11 +112,6 @@ def verify_pin_inline(cursor, conn, user_id: int, pin: str):
 
     # Reset failed attempts on success
     cursor.execute("UPDATE users SET failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = %s", (user_id,))
-
-
-def generate_transaction_code(branch_code: str = ""):
-    prefix = f"TRX-{branch_code}-" if branch_code else "TRX-"
-    return f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
 
 
 def get_item_details(cursor, item_type: str, item_id: int, branch_id: int = None):
@@ -179,7 +178,7 @@ FAILURE_EXPIRED = "expired"     # kedaluwarsa 24 jam (job domain F)
 # Kolom uang per baris item (dikonversi Decimal → float di respons)
 ITEM_MONEY_KEYS = (
     "unit_price", "discount_value", "discount_amount", "subtotal",
-    "trx_discount_amount", "promo_discount_amount", "voucher_discount_amount", "net_amount",
+    "trx_discount_amount", "promo_discount_amount", "voucher_discount_amount", "points_discount_amount", "net_amount",
 )
 
 
@@ -786,6 +785,7 @@ def price_cart(
     discount_value: Optional[float] = None,
     lock: bool = False,
     respect_reservations: bool = True,
+    use_points: bool = False,
 ):
     """Single source of truth harga keranjang (dipakai checkout CMS, checkout
     member, dan endpoint quote). Validasi item, stok, trainer PT, diskon manual,
@@ -897,6 +897,17 @@ def price_cart(
         )
     subtotal_after_discount = round(sum(i["net_amount"] for i in transaction_items), 2)
 
+    # Poin (1 poin = Rp1): potongan terakhir sebelum pajak, dibagi ke baris item
+    points = quote_points(cursor, buyer_user_id, subtotal_after_discount, use_points)
+    point_allocs = _allocate_whole(points["used"], [i["net_amount"] for i in transaction_items])
+    for item, a in zip(transaction_items, point_allocs):
+        item["points_discount_amount"] = a
+        if a:
+            item["net_amount"] = round(item["net_amount"] - a, 2)
+            item["item_discount_breakdown"].append({"type": "points", "name": "Poin", "amount": a})
+    points_discount = float(points["used"])
+    subtotal_after_discount = round(sum(i["net_amount"] for i in transaction_items), 2)
+
     tax = load_tax_settings(cursor)
     # Pajak & service dibulatkan ke rupiah utuh (total selalu tanpa sen)
     tax_amount = float(round(subtotal_after_discount * tax["tax_percentage"] / 100)) if tax["tax_enabled"] else 0.0
@@ -913,7 +924,12 @@ def price_cart(
         "discount_value": float(discount_value or 0) if transaction_discount_amount else 0,
         "promo_discount": disc["promo_discount"],
         "voucher_discount": disc["voucher_discount"],
-        "discount_amount": round(transaction_discount_amount + disc["promo_discount"] + disc["voucher_discount"], 2),
+        "discount_amount": round(
+            transaction_discount_amount + disc["promo_discount"] + disc["voucher_discount"] + points_discount, 2
+        ),
+        "points_used": points["used"],
+        "points_discount": points_discount,
+        "points": points,
         "applied_promo_ids": disc["applied_promo_ids"],
         "applied_voucher_codes": disc["applied_voucher_codes"],
         "breakdown": disc["breakdown"],
@@ -951,6 +967,9 @@ def quote_response(pricing):
         "transaction_discount": pricing["transaction_discount_amount"],
         "promo_discount": pricing["promo_discount"],
         "voucher_discount": pricing["voucher_discount"],
+        "points_used": pricing["points_used"],
+        "points_discount": pricing["points_discount"],
+        "points": pricing["points"],
         "discount_amount": pricing["discount_amount"],
         "subtotal_after_discount": pricing["subtotal_after_discount"],
         "tax_percentage": pricing["tax_percentage"],
@@ -974,6 +993,7 @@ def quote_response(pricing):
                 "trx_discount_amount": i["trx_discount_amount"],
                 "promo_discount_amount": i["promo_discount_amount"],
                 "voucher_discount_amount": i["voucher_discount_amount"],
+                "points_discount_amount": i["points_discount_amount"],
                 "net_amount": i["net_amount"],
                 "discount_breakdown": i["item_discount_breakdown"],
                 "trainer_id": i["trainer_id"],
@@ -986,7 +1006,7 @@ def quote_response(pricing):
 def insert_transaction(cursor, pricing, *, branch_id, branch_code, buyer_user_id, staff_id, payment_method,
                        notes, customer_name=None, customer_phone=None, customer_email=None, auto_renew=False):
     """Insert transaksi pending + item-nya. Returns (transaction_id, transaction_code)."""
-    transaction_code = generate_transaction_code(branch_code)
+    transaction_code = next_transaction_code(cursor, branch_code)
     promo_ids_json = json.dumps(pricing["applied_promo_ids"]) if pricing["applied_promo_ids"] else None
     voucher_codes_json = json.dumps(pricing["applied_voucher_codes"]) if pricing["applied_voucher_codes"] else None
     breakdown = pricing["breakdown"]
@@ -1000,8 +1020,10 @@ def insert_transaction(cursor, pricing, *, branch_id, branch_code, buyer_user_id
          subtotal, discount_type, discount_value, discount_amount, subtotal_after_discount,
          tax_percentage, tax_amount, service_charge_percentage, service_charge_amount,
          grand_total, payment_method, payment_status, paid_amount, paid_at,
-         promo_ids, promo_discount, voucher_codes, voucher_discount, discount_breakdown, notes, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+         promo_ids, promo_discount, voucher_codes, voucher_discount, discount_breakdown, notes, created_at,
+         points_used, points_discount)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s)
         """,
         (
             transaction_code, branch_id, buyer_user_id, staff_id, customer_name, customer_phone, customer_email,
@@ -1012,6 +1034,7 @@ def insert_transaction(cursor, pricing, *, branch_id, branch_code, buyer_user_id
             pricing["grand_total"], payment_method, "pending", 0, None,
             promo_ids_json, pricing["promo_discount"], voucher_codes_json, pricing["voucher_discount"],
             breakdown_json, notes, now,
+            pricing.get("points_used", 0), pricing.get("points_discount", 0),
         ),
     )
     transaction_id = cursor.lastrowid
@@ -1028,15 +1051,15 @@ def insert_transaction(cursor, pricing, *, branch_id, branch_code, buyer_user_id
             INSERT INTO transaction_items
             (transaction_id, item_type, item_id, item_name, quantity, unit_price,
              discount_type, discount_value, discount_amount, subtotal,
-             trx_discount_amount, promo_discount_amount, voucher_discount_amount, net_amount,
+             trx_discount_amount, promo_discount_amount, voucher_discount_amount, points_discount_amount, net_amount,
              discount_breakdown, metadata, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 transaction_id, item["item_type"], item["item_id"], item["item_name"], item["quantity"],
                 item["unit_price"], item["discount_type"], item["discount_value"], item["discount_amount"],
                 item["subtotal"], item["trx_discount_amount"], item["promo_discount_amount"],
-                item["voucher_discount_amount"], item["net_amount"],
+                item["voucher_discount_amount"], item.get("points_discount_amount", 0), item["net_amount"],
                 json.dumps(item["item_discount_breakdown"]) if item["item_discount_breakdown"] else None,
                 json.dumps(metadata, default=str), now,
             ),
@@ -1094,6 +1117,7 @@ def _cms_price(cursor, request: CheckoutRequest, buyer_user_id, branch_id, lock=
         discount_value=request.discount_value,
         lock=lock,
         respect_reservations=not is_cash,
+        use_points=request.use_points,
     )
 
 
@@ -1155,6 +1179,8 @@ def checkout(
 
     try:
         set_read_committed(cursor)
+        # Metode bayar dinamis (Settings → Keuangan): harus aktif & tampil di kasir
+        finance.ensure_payment_option(cursor, request.payment_method, "pos")
 
         if is_cash:
             # PIN kasir sendiri (lockout sama dengan approve/refund)
@@ -1394,7 +1420,7 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
             transaction["member"] = cursor.fetchone()
 
         # Format decimals
-        for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
+        for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "points_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
             if transaction.get(key):
                 transaction[key] = float(transaction[key])
         transaction["discount_breakdown"] = _parse_json(transaction.get("discount_breakdown"))
@@ -1516,7 +1542,7 @@ def get_all_transactions(
 
         # Format decimals
         for trx in transactions:
-            for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
+            for key in ["subtotal", "discount_amount", "promo_discount", "voucher_discount", "points_discount", "subtotal_after_discount", "tax_amount", "service_charge_amount", "grand_total", "paid_amount", "refund_amount"]:
                 if trx.get(key):
                     trx[key] = float(trx[key])
             trx["discount_breakdown"] = _parse_json(trx.get("discount_breakdown"))
@@ -2054,9 +2080,12 @@ def refund_transaction(
                     "transaction", transaction_id, f"Refund: {reason}", auth["user_id"], now,
                 ),
             )
+            finance.safe_sync(cursor, finance.sync_stock_log, cursor.lastrowid)
 
         # 5) Revert promo/voucher usage
         reverted_discounts = _revert_discount_usages(cursor, transaction_id)
+        points_result = points_on_refund(cursor, transaction, refund_amount, paid, auth["user_id"])
+        finance.safe_sync(cursor, finance.sync_transaction, transaction_id)
 
         notify(
             cursor, transaction.get("user_id"), ntype="info", branch_id=transaction["branch_id"],
@@ -2103,6 +2132,7 @@ def refund_transaction(
             "cancelled_class_bookings": cancelled_bookings["class"],
             "cancelled_pt_bookings": cancelled_bookings["pt"],
             "reverted_discount_usages": reverted_discounts,
+            "points": points_result,
         },
     }
 
@@ -2227,6 +2257,7 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
                     current_stock - item["quantity"], "transaction", transaction_id, staff_user_id, now,
                 ),
             )
+            finance.safe_sync(cursor, finance.sync_stock_log, cursor.lastrowid)
 
         elif item["item_type"] == "membership" and target_user_id:
             end_date_m = None
@@ -2434,6 +2465,8 @@ def _complete_payment(cursor, transaction: dict, staff_user_id: int) -> None:
 
     _activate_items(cursor, transaction, items, staff_user_id)
     _record_discount_usages(cursor, transaction)
+    # Poin: potong poin yang dipakai, beri poin belanja, cek referral
+    points_on_payment_completed(cursor, transaction)
 
     now = datetime.now()
     cursor.execute(
@@ -2451,6 +2484,8 @@ def _complete_payment(cursor, transaction: dict, staff_user_id: int) -> None:
             status_code=status.HTTP_409_CONFLICT,
             detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses sebelumnya (status bukan pending)"},
         )
+    # Keuangan: kas masuk + pendapatan, pajak & poin (catatan otomatis)
+    finance.safe_sync(cursor, finance.sync_transaction, transaction_id)
 
 
 @router.post("/{transaction_id}/approve-payment")

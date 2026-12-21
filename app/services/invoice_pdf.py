@@ -278,6 +278,7 @@ def render_invoice_pdf(trx: dict) -> bytes:
             if _num(d.get("amount")) <= 0:
                 continue
             label = (f"Voucher {d.get('code') or ''}" if d.get("type") == "voucher"
+                     else "Potongan poin" if d.get("type") == "points"
                      else f"Promo {d.get('name') or ''}" if d.get("type") == "promo"
                      else d.get("name") or "Diskon")
             lines.append(f"<font size=7.5 color='#2E7D32'>{_esc(label)} -{rp(d['amount'])}</font>")
@@ -307,12 +308,16 @@ def render_invoice_pdf(trx: dict) -> bytes:
     voucher_codes = ", ".join(v.get("code") or "" for v in breakdown.get("vouchers") or [] if v.get("code"))
     promo = _num(trx.get("promo_discount"))
     voucher = _num(trx.get("voucher_discount"))
-    manual = max(0.0, _num(trx.get("discount_amount")) - promo - voucher)
+    points = _num(trx.get("points_discount"))
+    manual = max(0.0, _num(trx.get("discount_amount")) - promo - voucher - points)
     summary = [("Subtotal", rp(trx.get("subtotal")), None)]
     if promo > 0:
         summary.append((f"Diskon promo{f' ({promo_names})' if promo_names else ''}", f"-{rp(promo)}", "#2E7D32"))
     if voucher > 0:
         summary.append((f"Diskon voucher{f' ({voucher_codes})' if voucher_codes else ''}", f"-{rp(voucher)}", "#2E7D32"))
+    if points > 0:
+        summary.append((f"Potongan poin ({int(trx.get('points_used') or 0):,} poin)".replace(",", "."),
+                        f"-{rp(points)}", "#2E7D32"))
     if manual > 0:
         summary.append(("Diskon", f"-{rp(manual)}", "#2E7D32"))
     if _num(trx.get("tax_amount")) > 0 or _num(trx.get("service_charge_amount")) > 0:

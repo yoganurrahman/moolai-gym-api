@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query, File, Form
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
+from app.services.finance import ensure_payment_option
 from app.services.notify import fmt_rp, fmt_when, notify, notify_staff
 from app.services.invoice_pdf import invoice_filename, load_invoice_data, render_invoice_pdf
 from app.tasks.nightly_jobs import PENDING_TRANSACTION_TTL_HOURS
@@ -49,10 +50,11 @@ class MemberCheckoutItem(BaseModel):
 
 class MemberCheckoutRequest(BaseModel):
     items: List[MemberCheckoutItem]
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet)$")
+    payment_method: str = Field(..., pattern=r"^[a-z0-9_]{2,30}$")  # kode payment_options
     auto_renew: bool = False
     promo_ids: Optional[List[int]] = None
     voucher_codes: Optional[List[str]] = None
+    use_points: bool = False
 
 
 class MemberQuoteRequest(BaseModel):
@@ -60,6 +62,7 @@ class MemberQuoteRequest(BaseModel):
     payment_method: Optional[str] = None
     promo_ids: Optional[List[int]] = None
     voucher_codes: Optional[List[str]] = None
+    use_points: bool = False
 
 
 class MemberCancelRequest(BaseModel):
@@ -82,7 +85,7 @@ def member_quote(
     try:
         pricing = price_cart(
             cursor, request.items, branch_id, auth["user_id"],
-            promo_ids=request.promo_ids, voucher_codes=request.voucher_codes,
+            promo_ids=request.promo_ids, voucher_codes=request.voucher_codes, use_points=request.use_points,
         )
         return {"success": True, "data": quote_response(pricing)}
     except HTTPException:
@@ -135,8 +138,12 @@ def member_checkout(
         pricing = price_cart(
             cursor, request.items, branch_id, buyer_user_id,
             promo_ids=request.promo_ids, voucher_codes=request.voucher_codes, lock=True,
+            use_points=request.use_points,
         )
         raise_if_discount_rejected(pricing)
+        # Tagihan Rp0 tidak memakai metode bayar; selain itu harus aktif untuk member
+        if float(pricing["grand_total"] or 0) > 0:
+            ensure_payment_option(cursor, request.payment_method, "member")
 
         transaction_id, transaction_code = insert_transaction(
             cursor,

@@ -36,6 +36,11 @@ SETTING_GROUPS = {
     "Booking Kelas": ["class_booking_advance_days", "class_cancel_hours"],
     "Booking PT": ["pt_booking_advance_days", "pt_cancel_hours"],
     "Subscription": ["subscription_retry_days", "subscription_retry_count"],
+    "Poin & Referral": [
+        "points_enabled", "points_earn_percent", "points_redeem_min", "points_redeem_max_percent",
+        "points_expiry_months", "referral_enabled", "referral_referrer_points", "referral_referee_points",
+        "referral_min_purchase", "referral_hold_days", "referral_monthly_cap",
+    ],
 }
 
 

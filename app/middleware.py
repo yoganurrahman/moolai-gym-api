@@ -460,6 +460,12 @@ def require_all_permissions(*permission_names: str):
     return permission_checker
 
 
+def has_permission(auth: dict, permission_name: str) -> bool:
+    """Sama dengan check_permission tapi mengembalikan bool (tanpa raise)."""
+    return (auth.get("role_name", "") or "").lower() == "superadmin" or \
+        permission_name in (auth.get("permission", []) or [])
+
+
 def check_permission(auth: dict, permission_name: str) -> None:
     """
     Check if user has specific permission. Raises HTTPException if not.

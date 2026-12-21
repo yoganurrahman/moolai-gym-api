@@ -16,6 +16,11 @@ from app.tasks.membership_jobs import (
     job_auto_unfreeze_memberships,
     job_auto_renew_memberships,
 )
+from app.tasks.points_jobs import (
+    job_expire_points,
+    job_points_expiry_reminders,
+    job_release_referrals,
+)
 from app.tasks.nightly_jobs import (
     job_auto_checkout,
     job_auto_no_show,
@@ -47,6 +52,9 @@ JOBS = {
     "resume_subscriptions": job_resume_paused_subscriptions,
     "auto_renew": job_auto_renew_memberships,
     "expiry_reminders": job_send_expiry_reminders,
+    "expire_points": job_expire_points,
+    "points_expiry_reminders": job_points_expiry_reminders,
+    "release_referrals": job_release_referrals,
     "upcoming_reminders": job_send_upcoming_reminders,
     "purge_audit_logs": job_purge_audit_logs,
 }

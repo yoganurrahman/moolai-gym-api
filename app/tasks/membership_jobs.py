@@ -12,13 +12,14 @@ Jalankan manual: ./venv/bin/python -m app.tasks.run <job|all>
 """
 import json
 import logging
-import uuid
 from datetime import date, datetime, timedelta
 
+from app.services.transaction_code import next_transaction_code
 from app.db import get_db_connection
 from app.utils.email import send_membership_expiry_reminder
 from app.tasks.membership_ops import unfreeze_membership_row
 
+from app.services.notify import fmt_rp
 logger = logging.getLogger(__name__)
 
 REMINDER_DAYS = (7, 3)
@@ -36,6 +37,17 @@ def _int_setting(settings: dict, key: str, default: int) -> int:
         return int(float(settings.get(key, default)))
     except (TypeError, ValueError):
         return default
+
+
+def _estimate_total(price, settings: dict) -> float:
+    """Perkiraan tagihan auto-renew (harga + pajak + service, dibulatkan seperti
+    price_cart) untuk teks pengingat."""
+    subtotal = float(price or 0)
+    tax = round(subtotal * float(settings.get("tax_percentage") or 0) / 100) \
+        if settings.get("tax_enabled") == "true" else 0
+    sc = round(subtotal * float(settings.get("service_charge_percentage") or 0) / 100) \
+        if settings.get("service_charge_enabled") == "true" else 0
+    return subtotal + tax + sc
 
 
 # ─────────────────────────────────────────────
@@ -57,6 +69,7 @@ def job_send_expiry_reminders() -> dict:
         cursor.execute(
             """
             SELECT mm.id, mm.user_id, mm.end_date, mp.name AS package_name,
+                   mm.auto_renew, mp.duration_days, mp.price, mp.is_active AS package_active,
                    u.name AS member_name, u.email AS member_email, u.default_branch_id
             FROM member_memberships mm
             JOIN users u ON u.id = mm.user_id
@@ -75,9 +88,14 @@ def job_send_expiry_reminders() -> dict:
         )
         rows = cursor.fetchall()
         result["eligible"] = len(rows)
+        settings = _get_settings(cursor, [
+            "tax_enabled", "tax_percentage", "service_charge_enabled", "service_charge_percentage",
+        ])
 
         for row in rows:
             days_remaining = (row["end_date"] - today).days
+            # Auto renew aktif → pengingat bahwa tagihan perpanjangan akan dibuat
+            auto = bool(row["auto_renew"]) and (row["duration_days"] or 0) >= 7 and bool(row["package_active"])
 
             cursor.execute(
                 """
@@ -103,12 +121,19 @@ def job_send_expiry_reminders() -> dict:
                 (
                     row["default_branch_id"],
                     row["user_id"],
-                    "Membership Segera Berakhir",
-                    f"Membership {row['package_name']} Anda berakhir dalam {days_remaining} hari "
-                    f"({expiry_str}). Perpanjang sekarang agar tetap bisa berlatih.",
+                    "Perpanjangan Otomatis" if auto else "Membership Segera Berakhir",
+                    (
+                        f"Membership {row['package_name']} berakhir {expiry_str} dan akan diperpanjang "
+                        f"otomatis. Tagihan {fmt_rp(_estimate_total(row['price'], settings))} terbit sehari "
+                        "sebelumnya. Matikan Auto Renew di Home bila tidak ingin diperpanjang."
+                    ) if auto else (
+                        f"Membership {row['package_name']} Anda berakhir dalam {days_remaining} hari "
+                        f"({expiry_str}). Perpanjang sekarang agar tetap bisa berlatih."
+                    ),
                     json.dumps({
                         "action": "view_membership",
                         "kind": "membership_expiry",
+                        "auto_renew": auto,
                         "membership_id": row["id"],
                         "days_remaining": days_remaining,
                         "date": str(today),
@@ -119,7 +144,8 @@ def job_send_expiry_reminders() -> dict:
             conn.commit()
             result["notified"] += 1
 
-            if row["member_email"]:
+            # Email "perpanjang sekarang" tidak relevan bila akan diperpanjang otomatis
+            if row["member_email"] and not auto:
                 try:
                     if send_membership_expiry_reminder(
                         to_email=row["member_email"],
@@ -387,8 +413,7 @@ def job_auto_renew_memberships() -> dict:
             sc_amount = float(round(subtotal * sc_percentage / 100)) if sc_enabled else 0.0
             grand_total = subtotal + tax_amount + sc_amount
 
-            prefix = f"TRX-{branch_code}-" if branch_code else "TRX-"
-            transaction_code = f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
+            transaction_code = next_transaction_code(cursor, branch_code)
             attempt_no = len(attempts) + 1
             notes = f"{marker}(percobaan {attempt_no}) — menunggu pembayaran member (auto_renew=True)"
 

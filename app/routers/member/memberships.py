@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, require_branch_id
+from app.tasks.membership_ops import AUTO_RENEW_MIN_DAYS, set_auto_renew
 
 logger = logging.getLogger(__name__)
 
@@ -21,20 +22,24 @@ router = APIRouter(prefix="/memberships", tags=["Member - Memberships"])
 
 class PurchaseMembershipRequest(BaseModel):
     package_id: int
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet)$")
+    payment_method: str = Field(..., pattern=r"^[a-z0-9_]{2,30}$")  # kode payment_options
     auto_renew: bool = False
     notes: Optional[str] = None
 
 
+class AutoRenewRequest(BaseModel):
+    enabled: bool
+
+
 class RenewMembershipRequest(BaseModel):
     membership_id: int
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet)$")
+    payment_method: str = Field(..., pattern=r"^[a-z0-9_]{2,30}$")  # kode payment_options
 
 
 class ChangeMembershipRequest(BaseModel):
     membership_id: int
     new_package_id: int
-    payment_method: str = Field(..., pattern=r"^(cash|transfer|qris|card|ewallet)$")
+    payment_method: str = Field(..., pattern=r"^[a-z0-9_]{2,30}$")  # kode payment_options
     auto_renew: bool = False
 
 
@@ -43,11 +48,6 @@ class ChangeMembershipRequest(BaseModel):
 def generate_membership_code():
     """Generate unique membership code"""
     return f"MBR-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-
-
-def generate_transaction_code():
-    """Generate unique transaction code"""
-    return f"TRX-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
 
 
 # ============== Endpoints ==============
@@ -62,7 +62,7 @@ def get_my_membership(auth: dict = Depends(verify_bearer_token)):
         cursor.execute(
             """
             SELECT mm.*, mp.name as package_name, mp.package_type,
-                   mp.include_classes, mp.facilities
+                   mp.include_classes, mp.facilities, mp.duration_days
             FROM member_memberships mm
             JOIN membership_packages mp ON mm.package_id = mp.id
             WHERE mm.user_id = %s AND mm.status = 'active'
@@ -92,6 +92,11 @@ def get_my_membership(auth: dict = Depends(verify_bearer_token)):
         else:
             membership["remaining_days"] = None
 
+        membership["auto_renew"] = bool(membership.get("auto_renew"))
+        membership["auto_renew_available"] = bool(
+            membership.get("end_date") and (membership.get("duration_days") or 0) >= AUTO_RENEW_MIN_DAYS
+        )
+
         return {
             "success": True,
             "data": membership,
@@ -102,6 +107,34 @@ def get_my_membership(auth: dict = Depends(verify_bearer_token)):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error_code": "GET_MEMBERSHIP_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.put("/{membership_id}/auto-renew")
+def update_my_auto_renew(membership_id: int, request: AutoRenewRequest, auth: dict = Depends(verify_bearer_token)):
+    """Member menyalakan / mematikan perpanjangan otomatis membership miliknya."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        data = set_auto_renew(cursor, membership_id, request.enabled, user_id=auth["user_id"])
+        conn.commit()
+        return {
+            "success": True,
+            "message": "Auto renew dinyalakan" if request.enabled else "Auto renew dimatikan",
+            "data": data,
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error updating auto renew: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "AUTO_RENEW_FAILED", "message": str(e)},
         )
     finally:
         cursor.close()

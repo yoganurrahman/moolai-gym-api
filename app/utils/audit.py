@@ -134,10 +134,28 @@ def _table_snap(table: str, key: str = "id") -> Callable:
     return snap
 
 
+def _snap_points(cursor, ids, _user_id):
+    row = _row(cursor, "users", "id = %s", (ids[0],))
+    return {k: v for k, v in row.items() if k in ("id", "name", "points_balance")} if row else None
+
+
+_snap_points.table = "users"  # type: ignore[attr-defined]
+
+
 # (regex path, nama tabel, label Indonesia, fungsi snapshot, key id di respons untuk create)
 # Urutan: yang paling spesifik dulu. Group angka di regex = id di path.
 _N = r"(\d+)"
 RESOURCES = [
+    (rf"^/api/cms/finance/entries/{_N}/void", "fin_entries", "catatan keuangan", _table_snap("fin_entries"), None),
+    (r"^/api/cms/finance/entries$", "fin_entries", "catatan keuangan", _table_snap("fin_entries"), "id"),
+    (rf"^/api/cms/finance/accounts/{_N}", "fin_accounts", "akun kas/bank", _table_snap("fin_accounts"), None),
+    (r"^/api/cms/finance/accounts$", "fin_accounts", "akun kas/bank", _table_snap("fin_accounts"), "id"),
+    (rf"^/api/cms/finance/categories/{_N}", "fin_categories", "kategori keuangan", _table_snap("fin_categories"), None),
+    (r"^/api/cms/finance/categories$", "fin_categories", "kategori keuangan", _table_snap("fin_categories"), "id"),
+    (rf"^/api/cms/finance/payment-options/{_N}", "payment_options", "metode bayar",
+     _table_snap("payment_options"), None),
+    (r"^/api/cms/finance/payment-options$", "payment_options", "metode bayar", _table_snap("payment_options"), "id"),
+    (rf"^/api/cms/points/member/{_N}/adjust", "users", "poin member", _snap_points, None),
     (rf"^/api/cms/quota/pt/{_N}/adjust", "member_pt_sessions", "kuota PT", _table_snap("member_pt_sessions"), None),
     (rf"^/api/cms/quota/class_pass/{_N}/adjust", "member_class_passes", "kuota class pass",
      _table_snap("member_class_passes"), None),

@@ -8,6 +8,7 @@ from typing import Optional, List
 from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
+from app.services import finance
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission
 from app.utils.branch_scope import ensure_branch_access
@@ -613,6 +614,7 @@ def update_branch_stock(
                     datetime.now(),
                 ),
             )
+            finance.safe_sync(cursor, finance.sync_stock_log, cursor.lastrowid)
 
         conn.commit()
 
