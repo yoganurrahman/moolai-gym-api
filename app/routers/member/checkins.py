@@ -66,6 +66,8 @@ def generate_qr_token(
 
     try:
         user_id = auth["user_id"]
+        # Serialisasi pembuatan QR per member (hanya 1 QR aktif)
+        checkin_service.lock_user(cursor, user_id)
         open_gym = checkin_service.get_open_gym_checkin(cursor, user_id)
         is_checkout = False
         message = None
@@ -115,11 +117,12 @@ def generate_qr_token(
 
         cursor.execute(
             """
-            INSERT INTO checkin_qr_tokens (user_id, token, checkin_type, booking_id, branch_id, expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO checkin_qr_tokens (user_id, token, checkin_type, booking_id, branch_id, is_checkout, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
             (user_id, token, request.checkin_type,
-             request.booking_id if request.checkin_type != "gym" else None, branch_id, expires_at),
+             request.booking_id if request.checkin_type != "gym" else None, branch_id,
+             1 if is_checkout else 0, expires_at),
         )
         conn.commit()
 
@@ -158,17 +161,9 @@ def checkout(auth: dict = Depends(verify_bearer_token)):
     cursor = conn.cursor(dictionary=True)
 
     try:
-        # Find active check-in
-        cursor.execute(
-            """
-            SELECT * FROM member_checkins
-            WHERE user_id = %s AND checkin_type = 'gym' AND checkout_time IS NULL
-            ORDER BY checkin_time DESC
-            LIMIT 1
-            """,
-            (auth["user_id"],),
-        )
-        checkin = cursor.fetchone()
+        # Serialisasi dengan scan QR / kamera untuk member yang sama
+        checkin_service.lock_user(cursor, auth["user_id"])
+        checkin = checkin_service.get_open_gym_checkin(cursor, auth["user_id"])
 
         if not checkin:
             raise HTTPException(
@@ -179,12 +174,7 @@ def checkout(auth: dict = Depends(verify_bearer_token)):
                 },
             )
 
-        # Update checkout time
-        checkout_time = datetime.now()
-        cursor.execute(
-            "UPDATE member_checkins SET checkout_time = %s WHERE id = %s AND checkout_time IS NULL",
-            (checkout_time, checkin["id"]),
-        )
+        checkout_time = checkin_service.perform_gym_checkout(cursor, checkin)
         conn.commit()
 
         # Calculate duration

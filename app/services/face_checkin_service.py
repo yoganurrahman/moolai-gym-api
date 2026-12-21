@@ -286,6 +286,8 @@ def delete_faces(conn, user_id: int) -> dict:
     """Hapus semua sampel + file crop, cabut persetujuan."""
     cursor = conn.cursor(dictionary=True)
     try:
+        # Urutan lock sama dengan enroll_faces (users → member_faces)
+        checkin_service.lock_user(cursor, user_id)
         cursor.execute("SELECT image_path FROM member_faces WHERE user_id = %s", (user_id,))
         paths = [r["image_path"] for r in cursor.fetchall() if r["image_path"]]
         cursor.execute("DELETE FROM member_faces WHERE user_id = %s", (user_id,))
@@ -412,9 +414,11 @@ def perform_face_action(conn, user_id: int, branch_id: int, actor_user_id: int, 
     """
     cursor = conn.cursor(dictionary=True)
     try:
+        # Lock dulu baru baca: semua cek (check-in terbuka, cooldown, visit)
+        # melihat data terbaru walau QR/kamera lain memproses user yang sama
+        checkin_service.lock_user(cursor, user_id)
         member = _get_member(cursor, user_id)
         first = member["name"]
-        checkin_service.lock_user(cursor, user_id)
 
         # 1) Kehadiran kelas / PT
         if mode != "exit":

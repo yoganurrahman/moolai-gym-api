@@ -579,9 +579,10 @@ def adjust_stock(
                 detail={"error_code": "RENTAL_PRODUCT", "message": "Tidak bisa adjust stock untuk produk rental"},
             )
 
-        # Get current branch stock (or 0 if no row exists yet)
+        # Get current branch stock (or 0 if no row exists yet) — dikunci supaya
+        # penjualan/approve bersamaan tidak tertimpa oleh nilai mutlak di bawah
         cursor.execute(
-            "SELECT stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s",
+            "SELECT stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s FOR UPDATE",
             (branch_id, product_id),
         )
         branch_row = cursor.fetchone()

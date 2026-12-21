@@ -411,7 +411,7 @@ def scan_qr_checkin(
             FROM checkin_qr_tokens cqt
             JOIN users u ON cqt.user_id = u.id
             WHERE cqt.token = %s
-            FOR UPDATE
+            FOR UPDATE OF cqt
             """,
             (request.token,),
         )
@@ -465,8 +465,22 @@ def scan_qr_checkin(
                 message += " (member masih check-in di gym)"
             return {"success": True, "message": message, "data": data}
 
-        # ── GYM: checkout bila masih ada check-in gym terbuka, selain itu check-in ──
+        # ── GYM: ikuti aksi yang dipilih saat QR dibuat (check-in / check-out) ──
         open_gym = checkin_service.get_open_gym_checkin(cursor, member_user_id)
+        wants_checkout = bool(token_row.get("is_checkout"))
+        if wants_checkout and not open_gym:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "ALREADY_CHECKED_OUT",
+                        "message": f"{member_name} sudah check-out (mis. otomatis). Minta member buat QR baru."},
+            )
+        if open_gym and not wants_checkout:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "ALREADY_CHECKED_IN",
+                        "message": f"{member_name} sudah check-in pukul "
+                                   f"{open_gym['checkin_time'].strftime('%H:%M')} (mis. lewat kamera)."},
+            )
         if open_gym:
             checkout_time = checkin_service.perform_gym_checkout(cursor, open_gym)
             conn.commit()

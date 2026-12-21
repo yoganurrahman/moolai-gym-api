@@ -57,8 +57,17 @@ def closed_reason(row: dict) -> str:
     return f"{CLOSED_PREFIX}: {row['reason']}"
 
 
-def ensure_branch_open(cursor, branch_id: Optional[int], day: date, what: str = "Booking") -> None:
-    """Tolak aksi (booking / check-in) bila cabang tutup pada hari tsb."""
+def ensure_branch_open(cursor, branch_id: Optional[int], day: date, what: str = "Booking",
+                       lock: bool = True) -> None:
+    """Tolak aksi (booking / check-in) bila cabang tutup pada hari tsb.
+
+    Baris cabang dikunci shared (gerbang): penyimpanan tanggal tutup mengunci
+    eksklusif (lock_branches_for_closure), jadi booking yang lolos cek ini pasti
+    sudah ter-commit sebelum tanggal tutup membatalkan booking — tidak ada yang
+    terlewat. lock=False untuk check-in (tidak ada yang perlu dibatalkan) atau
+    bila pemanggil sudah memegang lock lain yang dipakai penyimpanan tanggal tutup."""
+    if branch_id and lock:
+        cursor.execute("SELECT id FROM branches WHERE id = %s FOR SHARE", (branch_id,))
     row = closure_on(cursor, branch_id, day)
     if row:
         raise HTTPException(
@@ -79,3 +88,15 @@ def closed_dates(cursor, branch_id: Optional[int], date_from: date, date_to: dat
             out.setdefault(d, row["reason"])
             d += timedelta(days=1)
     return out
+
+
+def lock_branches_for_closure(cursor, branch_ids: Iterable[Optional[int]]) -> None:
+    """Kunci eksklusif baris cabang (urut id) sebelum menyimpan / menghapus
+    tanggal tutup. None di dalam branch_ids = semua cabang."""
+    ids = set(branch_ids)
+    if None in ids:
+        cursor.execute("SELECT id FROM branches ORDER BY id FOR UPDATE")
+    elif ids:
+        ph = ",".join(["%s"] * len(ids))
+        cursor.execute(f"SELECT id FROM branches WHERE id IN ({ph}) ORDER BY id FOR UPDATE", sorted(ids))
+    cursor.fetchall()

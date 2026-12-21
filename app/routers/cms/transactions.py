@@ -315,6 +315,33 @@ def _allocate_whole(amount, weights):
     return [float(b) for b in base]
 
 
+def lock_discount_rows(cursor, promo_ids=(), voucher_codes=(), promo_row_ids=(), voucher_row_ids=()):
+    """Kunci baris promo / voucher dalam urutan tetap (promo id naik, lalu voucher
+    id naik) di semua jalur (checkout, approve, refund) supaya dua transaksi dengan
+    kombinasi diskon yang sama tidak deadlock karena urutan input berbeda."""
+    pids = sorted({int(p) for p in list(promo_ids) + list(promo_row_ids)})
+    if pids:
+        cursor.execute(
+            f"SELECT id FROM promos WHERE id IN ({','.join(['%s'] * len(pids))}) ORDER BY id FOR UPDATE",
+            pids,
+        )
+        cursor.fetchall()
+    vids = sorted({int(v) for v in voucher_row_ids})
+    codes = sorted(set(voucher_codes))
+    if codes:
+        cursor.execute(
+            f"SELECT id FROM vouchers WHERE code IN ({','.join(['%s'] * len(codes))})",
+            codes,
+        )
+        vids = sorted(set(vids) | {r["id"] for r in cursor.fetchall()})
+    if vids:
+        cursor.execute(
+            f"SELECT id FROM vouchers WHERE id IN ({','.join(['%s'] * len(vids))}) ORDER BY id FOR UPDATE",
+            vids,
+        )
+        cursor.fetchall()
+
+
 def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo_ids, voucher_codes, lock: bool = False):
     """Hitung diskon promo + voucher (bertingkat per item) di atas base_amount.
 
@@ -336,6 +363,10 @@ def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo
     applied_voucher_codes, breakdown, rejected, remaining.
     """
     lock_sql = " FOR UPDATE" if lock else ""
+    if lock:
+        lock_discount_rows(
+            cursor, dedupe_promo_ids(promo_ids), normalize_voucher_codes(voucher_codes),
+        )
     remaining = max(0.0, float(base_amount))
     result = {
         "promo_discount": 0.0,
@@ -1106,7 +1137,8 @@ def checkout(
     - payment_method 'cash' (kasir): WAJIB `pin` kasir → transaksi langsung
       'paid' (approved_by = kasir), item diaktifkan, stok dipotong, pemakaian
       promo/voucher dicatat — lewat jalur yang sama dengan approve-payment.
-    - Non-tunai: transaksi 'pending' menunggu approve (transaction.update).
+    - Non-tunai: transaksi 'pending' menunggu approve (transaction.update),
+      kecuali total Rp0 (voucher / promo 100%) → langsung lunas tanpa PIN.
     """
     check_permission(auth, "transaction.create")
 
@@ -1130,8 +1162,9 @@ def checkout(
 
         buyer_user_id, staff_id = _resolve_cms_buyer(cursor, request, auth)
 
-        if is_cash and buyer_user_id:
+        if buyer_user_id:
             # Urutan kunci sama dengan approve: user member → stok → promo/voucher
+            # (transaksi Rp0 non-tunai juga langsung diaktifkan di bawah)
             cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (buyer_user_id,))
 
         # Get branch code
@@ -1161,16 +1194,19 @@ def checkout(
         )
 
         data = checkout_response_data(pricing, transaction_id, transaction_code)
+        # Tagihan Rp0 (mis. voucher gratis 100%) tidak perlu dibayar / di-approve
+        free = float(pricing["grand_total"] or 0) <= 0
 
-        if is_cash:
-            # Tunai di kasir: langsung lunas lewat jalur yang sama dengan approve-payment
+        if is_cash or free:
+            # Tunai di kasir / Rp0: langsung lunas lewat jalur yang sama dengan approve-payment
             transaction = _lock_pending_transaction(cursor, transaction_id)
             _complete_payment(cursor, transaction, auth["user_id"])
             conn.commit()
             data.update({"payment_status": "paid", "paid_amount": pricing["grand_total"], "approved_by": auth["user_id"]})
             return {
                 "success": True,
-                "message": "Transaksi tunai berhasil, item telah diaktifkan",
+                "message": ("Transaksi Rp0 lunas, item telah diaktifkan" if free and not is_cash
+                            else "Transaksi tunai berhasil, item telah diaktifkan"),
                 "data": data,
             }
 
@@ -1522,6 +1558,11 @@ def _revert_discount_usages(cursor, transaction_id: int):
         (transaction_id,),
     )
     usages = cursor.fetchall()
+    lock_discount_rows(
+        cursor,
+        promo_row_ids=[u["discount_id"] for u in usages if u["discount_type"] == "promo"],
+        voucher_row_ids=[u["discount_id"] for u in usages if u["discount_type"] != "promo"],
+    )
     for u in usages:
         table = "promos" if u["discount_type"] == "promo" else "vouchers"
         cursor.execute(
@@ -1812,6 +1853,11 @@ def refund_transaction(
         today = now.date()
         cancel_reason = f"Refund: {reason}"[:255]
 
+        # Kunci member (urutan sama dengan approve: transaksi → member → stok)
+        # supaya geser antrian membership tidak balapan dengan approve / unfreeze
+        if transaction["user_id"]:
+            cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (transaction["user_id"],))
+
         # 2) Lock entitlement rows
         cursor.execute(
             """
@@ -1973,7 +2019,11 @@ def refund_transaction(
             "SELECT * FROM transaction_items WHERE transaction_id = %s AND item_type = 'product' ORDER BY item_id",
             (transaction_id,),
         )
-        for item in cursor.fetchall():
+        product_items = cursor.fetchall()
+        rental_ids = _rental_product_ids(cursor, product_items)
+        for item in product_items:
+            if int(item["item_id"]) in rental_ids:
+                continue  # sewa tidak memotong stok saat approve
             cursor.execute(
                 "SELECT stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s FOR UPDATE",
                 (transaction["branch_id"], item["item_id"]),
@@ -2121,12 +2171,31 @@ def _activate_items(cursor, transaction: dict, items: list, staff_user_id: int):
         # Serialisasi aktivasi per member (hitung tanggal mulai membership berurutan)
         cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (target_user_id,))
 
+    # Produk sewa tidak memotong stok (sama dengan cek stok saat checkout)
+    rental_ids = _rental_product_ids(cursor, items)
+    # Kunci stok semua produk sekaligus, urut product_id (sama dengan cek stok
+    # checkout & refund) supaya dua transaksi berisi produk yang sama tidak deadlock
+    stock_ids = sorted({
+        int(i["item_id"]) for i in items
+        if i["item_type"] == "product" and int(i["item_id"]) not in rental_ids
+    })
+    if stock_ids:
+        ph = ",".join(["%s"] * len(stock_ids))
+        cursor.execute(
+            f"SELECT product_id FROM branch_product_stock WHERE branch_id = %s AND product_id IN ({ph}) "
+            "ORDER BY product_id FOR UPDATE",
+            [branch_id] + stock_ids,
+        )
+        cursor.fetchall()
+
     for item in items:
         metadata = _parse_json(item.get("metadata"), {}) or {}
         details = metadata.get("details", {}) or {}
         qty = max(1, int(item.get("quantity") or 1))
 
-        if item["item_type"] == "product":
+        if item["item_type"] == "product" and int(item["item_id"]) in rental_ids:
+            pass  # sewa: tanpa mutasi stok
+        elif item["item_type"] == "product":
             cursor.execute(
                 "SELECT stock FROM branch_product_stock WHERE branch_id = %s AND product_id = %s FOR UPDATE",
                 (branch_id, item["item_id"]),
@@ -2258,6 +2327,7 @@ def _record_discount_usages(cursor, transaction: dict):
             detail={"error_code": "DISCOUNT_LIMIT_REACHED", "message": msg + ". Tolak transaksi ini lalu buat ulang tanpa diskon tersebut."},
         )
 
+    lock_discount_rows(cursor, promo_ids, voucher_codes)
     for pid in promo_ids:
         cursor.execute("SELECT id, name, usage_limit, usage_count, per_user_limit FROM promos WHERE id = %s FOR UPDATE", (pid,))
         promo = cursor.fetchone()
@@ -2340,6 +2410,17 @@ def _lock_pending_transaction(cursor, transaction_id: int):
             },
         )
     return transaction
+
+
+def _rental_product_ids(cursor, items) -> set:
+    ids = sorted({int(i["item_id"]) for i in items if i["item_type"] == "product"})
+    if not ids:
+        return set()
+    cursor.execute(
+        f"SELECT id FROM products WHERE is_rental = 1 AND id IN ({','.join(['%s'] * len(ids))})",
+        ids,
+    )
+    return {r["id"] for r in cursor.fetchall()}
 
 
 def _complete_payment(cursor, transaction: dict, staff_user_id: int) -> None:

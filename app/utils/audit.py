@@ -138,6 +138,11 @@ def _table_snap(table: str, key: str = "id") -> Callable:
 # Urutan: yang paling spesifik dulu. Group angka di regex = id di path.
 _N = r"(\d+)"
 RESOURCES = [
+    (rf"^/api/cms/quota/pt/{_N}/adjust", "member_pt_sessions", "kuota PT", _table_snap("member_pt_sessions"), None),
+    (rf"^/api/cms/quota/class_pass/{_N}/adjust", "member_class_passes", "kuota class pass",
+     _table_snap("member_class_passes"), None),
+    (rf"^/api/cms/quota/membership/{_N}/adjust", "member_memberships", "kuota kelas membership",
+     _table_snap("member_memberships"), None),
     (rf"^/api/cms/branches/closures/{_N}", "branch_closures", "tanggal tutup cabang",
      _table_snap("branch_closures"), None),
     (r"^/api/cms/branches/closures$", "branch_closures", "tanggal tutup cabang",

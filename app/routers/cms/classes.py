@@ -220,6 +220,14 @@ def _guard_future_bookings(cursor, where_sql: str, params, cancel: bool, reason:
                            default_reason: str) -> int:
     """Block a change that would strand upcoming `booked` bookings, unless the caller
     explicitly asked to cancel + refund them (done here, same transaction)."""
+    if where_sql.startswith("cs."):
+        # Kunci jadwal terdampak dulu (urut id, sama dengan jalur booking:
+        # jadwal → booking) supaya booking baru tidak lolos di tengah proses.
+        cursor.execute(
+            f"SELECT cs.id FROM class_schedules cs WHERE {where_sql} ORDER BY cs.id FOR UPDATE",
+            params,
+        )
+        cursor.fetchall()
     future = lock_future_booked(cursor, where_sql, params)
     if not future:
         return 0

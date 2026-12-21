@@ -145,7 +145,7 @@ def find_valid_membership(cursor, user_id: int, for_update: bool = False, subjec
                ))
         ORDER BY (mm.end_date IS NULL) ASC, mm.end_date ASC, mm.id ASC
         LIMIT 1
-        {"FOR UPDATE" if for_update else ""}
+        {"FOR UPDATE OF mm" if for_update else ""}
         """,
         (user_id, today, today, today, today + timedelta(days=1)),
     )
@@ -211,7 +211,7 @@ def perform_gym_checkin(cursor, user_id: int, branch_id: int, checked_in_by: Opt
     Return: checkin_id, checkin_time, membership, visit_remaining (None = bukan paket visit),
     visit_deducted (bool), visit_note (teks untuk ditampilkan / None).
     """
-    ensure_branch_open(cursor, branch_id, date.today(), "Check-in")
+    ensure_branch_open(cursor, branch_id, date.today(), "Check-in", lock=False)
     check_cooldown(cursor, user_id, subject)
     membership = find_valid_membership(cursor, user_id, for_update=True, subject=subject)
     now = datetime.now()
@@ -307,7 +307,8 @@ def get_class_booking(cursor, booking_id: int, user_id: Optional[int] = None, fo
         sql += " AND cb.user_id = %s"
         params.append(user_id)
     if for_update:
-        sql += " FOR UPDATE"
+        # Hanya baris booking (jadwal / cabang tidak ikut terkunci)
+        sql += " FOR UPDATE OF cb"
     cursor.execute(sql, params)
     return cursor.fetchone()
 
@@ -328,7 +329,8 @@ def get_pt_booking(cursor, booking_id: int, user_id: Optional[int] = None, for_u
         sql += " AND pb.user_id = %s"
         params.append(user_id)
     if for_update:
-        sql += " FOR UPDATE"
+        # Hanya baris booking (trainer / user / cabang tidak ikut terkunci)
+        sql += " FOR UPDATE OF pb"
     cursor.execute(sql, params)
     return cursor.fetchone()
 
@@ -644,10 +646,12 @@ def class_arrival_gym_checkin(cursor, user_id: int, branch_id: int, checked_in_b
     """
     try:
         find_valid_membership(cursor, user_id, for_update=True, subject=subject)
+        # Cooldown / cabang tutup / dll. tidak boleh menggagalkan kehadiran kelas:
+        # cukup tanpa check-in gym (cek dilakukan sebelum ada perubahan data)
+        return perform_gym_checkin(cursor, user_id, branch_id, checked_in_by, method=method, subject=subject,
+                                   exempt_visit=True, exempt_reason="class_arrival")
     except HTTPException:
         return None
-    return perform_gym_checkin(cursor, user_id, branch_id, checked_in_by, method=method, subject=subject,
-                               exempt_visit=True, exempt_reason="class_arrival")
 
 
 def arrival_message(name: str, item: dict) -> str:

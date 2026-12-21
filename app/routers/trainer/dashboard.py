@@ -664,7 +664,7 @@ def trainer_scan_qr(
             FROM checkin_qr_tokens cqt
             JOIN users u ON cqt.user_id = u.id
             WHERE cqt.token = %s
-            FOR UPDATE
+            FOR UPDATE OF cqt
             """,
             (request.token,),
         )

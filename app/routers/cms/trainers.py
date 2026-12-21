@@ -428,6 +428,13 @@ def update_trainer(
 
     try:
         # Check if trainer exists
+        # Urutan lock sama dengan booking PT (paket → trainer): kunci paket aktif
+        # trainer ini dulu supaya tidak deadlock dengan member yang sedang booking
+        cursor.execute(
+            "SELECT id FROM member_pt_sessions WHERE trainer_id = %s AND status = 'active' ORDER BY id FOR UPDATE",
+            (trainer_id,),
+        )
+        cursor.fetchall()
         cursor.execute("SELECT id, is_active FROM trainers WHERE id = %s FOR UPDATE", (trainer_id,))
         current = cursor.fetchone()
         if not current:
@@ -511,6 +518,13 @@ def delete_trainer(
     cursor = conn.cursor(dictionary=True)
 
     try:
+        # Urutan lock sama dengan booking PT (paket → trainer): kunci paket aktif
+        # trainer ini dulu supaya tidak deadlock dengan member yang sedang booking
+        cursor.execute(
+            "SELECT id FROM member_pt_sessions WHERE trainer_id = %s AND status = 'active' ORDER BY id FOR UPDATE",
+            (trainer_id,),
+        )
+        cursor.fetchall()
         cursor.execute("SELECT id FROM trainers WHERE id = %s FOR UPDATE", (trainer_id,))
         if not cursor.fetchone():
             raise HTTPException(

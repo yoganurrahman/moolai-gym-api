@@ -29,6 +29,8 @@ from app.routers.cms.transactions import (
     count_pending_reservations,
     FAILURE_CANCELLED,
     ITEM_IMAGE_SQL,
+    _complete_payment,
+    _lock_pending_transaction,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,8 @@ def member_checkout(
     try:
         set_read_committed(cursor)
         buyer_user_id = auth["user_id"]
+        # Urutan kunci sama dengan approve: member → stok → promo/voucher
+        cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (buyer_user_id,))
 
         # Get branch code
         cursor.execute("SELECT code FROM branches WHERE id = %s", (branch_id,))
@@ -146,6 +150,22 @@ def member_checkout(
             notes=None,
             auto_renew=request.auto_renew,
         )
+        # Tagihan Rp0 (voucher / promo gratis 100%): langsung lunas & item aktif,
+        # tanpa bukti bayar / approval (jalur yang sama dengan approve-payment)
+        if float(pricing["grand_total"] or 0) <= 0:
+            transaction = _lock_pending_transaction(cursor, transaction_id)
+            _complete_payment(cursor, transaction, None)
+            notify(
+                cursor, buyer_user_id, ntype="success", branch_id=branch_id,
+                title="Pembelian berhasil",
+                message=f"Transaksi {transaction_code} gratis (Rp0) dan paket kamu sudah aktif.",
+                data={"target": "transaction", "transaction_id": transaction_id},
+            )
+            conn.commit()
+            data = checkout_response_data(pricing, transaction_id, transaction_code)
+            data.update({"payment_status": "paid", "paid_amount": 0})
+            return {"success": True, "message": "Transaksi gratis, paket sudah aktif", "data": data}
+
         # Item activation (stock deduct, membership, class pass, PT) happens on CMS approval
 
         deadline = datetime.now() + timedelta(hours=PENDING_TRANSACTION_TTL_HOURS)

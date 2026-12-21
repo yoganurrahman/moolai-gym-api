@@ -10,7 +10,7 @@ from . import (
     users, roles, permissions, packages, products,
     memberships, checkins, classes, trainers, pt,
     transactions, subscriptions, reports, branches, settings, promos, face, audit,
-    branch_closures,
+    branch_closures, quota,
 )
 
 # Sebelum branches: /branches/closures jangan tertangkap /branches/{branch_id}
@@ -33,3 +33,4 @@ router.include_router(settings.router)
 router.include_router(promos.router)
 router.include_router(face.router)
 router.include_router(audit.router)
+router.include_router(quota.router)

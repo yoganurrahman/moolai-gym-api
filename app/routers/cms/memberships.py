@@ -411,6 +411,17 @@ def freeze_membership(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={"error_code": "MEMBERSHIP_ENDED", "message": "Membership sudah berakhir"},
                 )
+            # Freeze melewati masa aktif membuat antrian membership berikutnya
+            # mulai berlaku saat "dibekukan" lalu ikut tergeser saat unfreeze
+            if membership["end_date"] and request.freeze_until > membership["end_date"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error_code": "FREEZE_BEYOND_END",
+                        "message": "Tanggal akhir freeze tidak boleh melewati masa aktif membership "
+                                   f"({membership['end_date'].strftime('%d-%m-%Y')})",
+                    },
+                )
 
             # Batas freeze kumulatif per membership (<= 0 = tanpa batas)
             max_days = get_int_setting(cursor, "max_freeze_days", DEFAULT_MAX_FREEZE_DAYS)

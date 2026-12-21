@@ -381,9 +381,10 @@ def job_auto_renew_memberships() -> dict:
             branch_code = branch_row["code"] if branch_row else ""
 
             # Pricing — sama dengan member checkout (tanpa promo/voucher)
+            # Pajak & service dibulatkan ke rupiah utuh (sama dengan price_cart)
             subtotal = float(m["price"])
-            tax_amount = subtotal * (tax_percentage / 100) if tax_enabled else 0
-            sc_amount = subtotal * (sc_percentage / 100) if sc_enabled else 0
+            tax_amount = float(round(subtotal * tax_percentage / 100)) if tax_enabled else 0.0
+            sc_amount = float(round(subtotal * sc_percentage / 100)) if sc_enabled else 0.0
             grand_total = subtotal + tax_amount + sc_amount
 
             prefix = f"TRX-{branch_code}-" if branch_code else "TRX-"
@@ -428,10 +429,12 @@ def job_auto_renew_memberships() -> dict:
                 """
                 INSERT INTO transaction_items
                 (transaction_id, item_type, item_id, item_name, quantity, unit_price,
-                 discount_type, discount_value, discount_amount, subtotal, metadata, created_at)
-                VALUES (%s, 'membership', %s, %s, 1, %s, NULL, 0, 0, %s, %s, %s)
+                 discount_type, discount_value, discount_amount, subtotal,
+                 trx_discount_amount, promo_discount_amount, voucher_discount_amount, net_amount,
+                 metadata, created_at)
+                VALUES (%s, 'membership', %s, %s, 1, %s, NULL, 0, 0, %s, 0, 0, 0, %s, %s, %s)
                 """,
-                (transaction_id, m["package_id"], m["package_name"], subtotal, subtotal,
+                (transaction_id, m["package_id"], m["package_name"], subtotal, subtotal, subtotal,
                  json.dumps(metadata), datetime.now()),
             )
 

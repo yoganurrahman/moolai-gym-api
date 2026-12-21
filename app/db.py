@@ -29,6 +29,12 @@ class ConnectionWrapper:
         return self._conn.rollback()
 
     def close(self):
+        # Jalur error yang lupa rollback: lepaskan lock transaksi yang belum di-commit
+        # sebelum koneksi ditutup (yang sudah di-commit tidak terpengaruh)
+        try:
+            self._conn.rollback()
+        except Exception:  # noqa: BLE001 — koneksi bisa sudah putus
+            pass
         return self._conn.close()
 
 
@@ -42,5 +48,9 @@ def get_db_connection(auth=None):
         database=DB_CONFIG["database"],
         charset="utf8mb4",
         cursorclass=pymysql.cursors.DictCursor,
+        # READ COMMITTED: bacaan biasa setelah FOR UPDATE melihat data terbaru
+        # (REPEATABLE READ memakai snapshot lama → cek bentrok/duplikat bisa
+        # lolos dua kali) dan gap lock jauh berkurang (lebih sedikit deadlock).
+        init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
     )
     return ConnectionWrapper(conn)

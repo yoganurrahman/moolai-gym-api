@@ -332,10 +332,19 @@ def get_cancelled_sessions(cursor, schedule_ids, date_from: date, date_to: date)
 
 def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class_date: date,
                           branch_id: Optional[int] = None, preferred_access: Optional[dict] = None,
-                          for_staff: bool = False) -> dict:
+                          for_staff: bool = False, branch_gate: bool = True) -> dict:
     """Book one seat in one transaction (schedule row locked, credit rows locked,
-    guarded updates). Caller must commit. Raises HTTPException on business errors."""
+    guarded updates). Caller must commit. Raises HTTPException on business errors.
+
+    Lock order: cabang (shared, gerbang tanggal tutup) → jadwal → member → kredit.
+    branch_gate=False dipakai promosi waitlist (pemanggil sudah memegang jadwal)."""
     subject = "Member" if for_staff else "Kamu"
+
+    if branch_gate:
+        cursor.execute("SELECT branch_id FROM class_schedules WHERE id = %s", (schedule_id,))
+        sched_branch = cursor.fetchone()
+        if sched_branch:
+            ensure_branch_open(cursor, sched_branch["branch_id"], class_date)
 
     schedule = lock_schedule(cursor, schedule_id)
     if not schedule or not schedule["is_active"] or not schedule["class_type_active"]:
@@ -349,7 +358,8 @@ def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class
 
     validate_booking_window(cursor, schedule, class_date)
 
-    ensure_branch_open(cursor, schedule["branch_id"], class_date)
+    if not branch_gate:
+        ensure_branch_open(cursor, schedule["branch_id"], class_date, lock=False)
     if get_cancelled_sessions(cursor, [schedule_id], class_date, class_date):
         raise _bad_request("SESSION_CANCELLED", "Sesi kelas ini dibatalkan oleh studio")
 
@@ -370,6 +380,10 @@ def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class
             "Member sudah booking kelas ini" if for_staff else "Anda sudah booking kelas ini",
         )
     reactivate_id = existing["id"] if existing else None
+
+    # Kunci member: booking kelas lain / PT untuk member yang sama menunggu di sini,
+    # jadi cek bentrok jam di bawah selalu melihat booking yang sudah ter-commit.
+    cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
 
     new_start, new_end = schedule["start_time"], schedule["end_time"]
     cursor.execute(
@@ -633,7 +647,7 @@ def promote_waitlist(conn, cursor, schedule_id: int, class_date: date) -> dict:
         try:
             booked = perform_class_booking(
                 conn, cursor, user_id=entry["user_id"], schedule_id=schedule_id,
-                class_date=class_date, branch_id=None, for_staff=False,
+                class_date=class_date, branch_id=None, for_staff=False, branch_gate=False,
             )
         except HTTPException as e:
             cursor.execute("ROLLBACK TO SAVEPOINT wl_promote")

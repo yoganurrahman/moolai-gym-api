@@ -15,8 +15,9 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import check_permission, verify_bearer_token
+from app.routers.cms.memberships import run_with_lock_retry
 from app.routers.member.classes import cancel_and_refund_bookings, expire_waitlist
-from app.services.branch_closure import closed_reason, fmt_range
+from app.services.branch_closure import closed_reason, fmt_range, lock_branches_for_closure
 from app.services.pt_service import cancel_pt_booking
 from app.utils.branch_scope import branch_forbidden, ensure_branch_access, get_allowed_branches
 
@@ -144,9 +145,10 @@ def _apply(cursor, closure: dict, actor_id: int) -> dict:
                 INSERT INTO class_session_cancellations
                 (schedule_id, class_date, reason, cancelled_by, cancelled_bookings, created_at)
                 VALUES (%s, %s, %s, %s, %s, %s)
-                ON DUPLICATE KEY UPDATE reason = VALUES(reason), cancelled_by = VALUES(cancelled_by),
-                    cancelled_bookings = cancelled_bookings + VALUES(cancelled_bookings)
+                ON DUPLICATE KEY UPDATE cancelled_bookings = cancelled_bookings + VALUES(cancelled_bookings)
                 """,
+                # Sesi yang sudah dibatalkan staff tetap memakai alasan staff
+                # (tidak ikut dibuka lagi saat tanggal tutup dihapus)
                 (s["id"], d, reason, actor_id, cancelled, datetime.now()),
             )
         d += timedelta(days=1)
@@ -255,29 +257,44 @@ def _save(closure_id: Optional[int], request: ClosureRequest, auth: dict) -> dic
     try:
         _validate(cursor, auth, request)
         reason = request.reason.strip()
-        if closure_id is None:
-            cursor.execute(
-                """
-                INSERT INTO branch_closures (branch_id, start_date, end_date, reason, created_by)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (request.branch_id, request.start_date, request.end_date, reason, auth["user_id"]),
-            )
-            closure_id = cursor.lastrowid
-        else:
-            old = _get(cursor, closure_id)
-            _ensure_closure_access(cursor, auth, old)
-            _release(cursor, old)
-            cursor.execute(
-                """
-                UPDATE branch_closures SET branch_id = %s, start_date = %s, end_date = %s, reason = %s
-                WHERE id = %s
-                """,
-                (request.branch_id, request.start_date, request.end_date, reason, closure_id),
-            )
-        closure = _get(cursor, closure_id)
-        counts = _apply(cursor, closure, auth["user_id"])
-        conn.commit()
+
+        def _tx():
+            cid = closure_id
+            # Gerbang: booking / check-in baru di cabang ini menunggu sampai selesai
+            branch_ids = {request.branch_id}
+            if cid is not None:
+                cursor.execute("SELECT branch_id FROM branch_closures WHERE id = %s", (cid,))
+                prev = cursor.fetchone()
+                if prev:
+                    branch_ids.add(prev["branch_id"])
+            lock_branches_for_closure(cursor, branch_ids)
+            if cid is None:
+                cursor.execute(
+                    """
+                    INSERT INTO branch_closures (branch_id, start_date, end_date, reason, created_by)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (request.branch_id, request.start_date, request.end_date, reason, auth["user_id"]),
+                )
+                cid = cursor.lastrowid
+            else:
+                old = _get(cursor, cid)
+                _ensure_closure_access(cursor, auth, old)
+                _release(cursor, old)
+                cursor.execute(
+                    """
+                    UPDATE branch_closures SET branch_id = %s, start_date = %s, end_date = %s, reason = %s
+                    WHERE id = %s
+                    """,
+                    (request.branch_id, request.start_date, request.end_date, reason, cid),
+                )
+            row = _get(cursor, cid)
+            result = _apply(cursor, row, auth["user_id"])
+            conn.commit()
+            return row, result
+
+        # Banyak baris dikunci (booking, kuota) → ulangi bila kena deadlock
+        closure, counts = run_with_lock_retry(conn, _tx)
 
         total = counts["class_bookings"] + counts["pt_bookings"]
         msg = "Tanggal tutup disimpan"
@@ -315,6 +332,10 @@ def delete_closure(closure_id: int, auth: dict = Depends(verify_bearer_token)):
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
+        cursor.execute("SELECT branch_id FROM branch_closures WHERE id = %s", (closure_id,))
+        prev = cursor.fetchone()
+        if prev:
+            lock_branches_for_closure(cursor, {prev["branch_id"]})
         closure = _get(cursor, closure_id)
         _ensure_closure_access(cursor, auth, closure)
         _release(cursor, closure)

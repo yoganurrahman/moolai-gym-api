@@ -30,6 +30,10 @@ def unfreeze_membership_row(cursor, membership: dict, today: date) -> dict:
       sama digeser dengan jumlah hari yang sama agar tidak overlap.
     Return dict {updated: bool, frozen_days, new_end_date, shifted}.
     """
+    # Serialisasi dengan aktivasi membership baru (approve / checkout juga mengunci
+    # member lalu membaca MAX(end_date)): antrian yang digeser di bawah selalu lengkap.
+    cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (membership["user_id"],))
+
     frozen_days = compute_unfreeze_days(membership, today)
     old_end = membership.get("end_date")
     new_end = old_end + timedelta(days=frozen_days) if old_end and frozen_days else old_end
@@ -58,8 +62,10 @@ def unfreeze_membership_row(cursor, membership: dict, today: date) -> dict:
             WHERE user_id = %s AND id <> %s
               AND status = 'active'
               AND start_date > %s
+              AND start_date > %s
             """,
-            (frozen_days, frozen_days, datetime.now(), membership["user_id"], membership["id"], old_end),
+            # Hanya antrian yang belum mulai (yang sudah dipakai tidak digeser)
+            (frozen_days, frozen_days, datetime.now(), membership["user_id"], membership["id"], old_end, today),
         )
         shifted = cursor.rowcount
 

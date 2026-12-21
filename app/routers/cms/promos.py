@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, check_permission
+from app.routers.cms.transactions import count_pending_reservations
 
 logger = logging.getLogger(__name__)
 
@@ -481,12 +482,27 @@ def update_voucher(voucher_id: int, request: VoucherUpdate, auth: dict = Depends
     cursor = conn.cursor(dictionary=True)
 
     try:
-        cursor.execute("SELECT id FROM vouchers WHERE id = %s", (voucher_id,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT id, code, usage_count FROM vouchers WHERE id = %s FOR UPDATE", (voucher_id,))
+        current = cursor.fetchone()
+        if not current:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error_code": "VOUCHER_NOT_FOUND", "message": "Voucher tidak ditemukan"},
             )
+
+        # Transaksi pending menyimpan KODE voucher: ganti kode → pemakaian tidak
+        # tercatat saat approve & kuota bisa terlewati. Kunci kode bila sudah dipakai.
+        if request.code and request.code.upper() != current["code"]:
+            pending = count_pending_reservations(cursor, "voucher", current["code"])
+            if pending or (current["usage_count"] or 0) > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error_code": "VOUCHER_CODE_LOCKED",
+                        "message": "Kode voucher tidak bisa diganti karena sudah dipakai / ada transaksi pending. "
+                                   "Buat voucher baru bila perlu kode lain.",
+                    },
+                )
 
         # Check code uniqueness if changing
         if request.code:

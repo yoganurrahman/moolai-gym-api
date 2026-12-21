@@ -25,6 +25,7 @@ from app.tasks.nightly_jobs import (
     job_resume_paused_subscriptions,
     job_expire_class_waitlist,
     job_auto_attend,
+    job_promote_open_waitlists,
     job_send_upcoming_reminders,
     job_purge_audit_logs,
 )
@@ -34,6 +35,7 @@ from app.tasks.nightly_jobs import (
 # expire sebelum auto-renew; reminder terakhir.
 JOBS = {
     "auto_attend": job_auto_attend,
+    "promote_waitlists": job_promote_open_waitlists,
     "auto_checkout": job_auto_checkout,
     "auto_no_show": job_auto_no_show,
     "expire_class_waitlist": job_expire_class_waitlist,

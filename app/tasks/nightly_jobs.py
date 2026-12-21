@@ -13,7 +13,10 @@ Nightly housekeeping jobs (semua idempotent, mengembalikan dict jumlah perubahan
 Jalankan manual: ./venv/bin/python -m app.tasks.run <job|all>
 """
 import logging
+import time
 from datetime import date, datetime, timedelta
+
+from pymysql.err import OperationalError
 
 from app.db import get_db_connection
 from app.services.notify import fmt_when, notify, trainer_user_id
@@ -26,22 +29,34 @@ PENDING_EXPIRED_NOTE = "Kedaluwarsa otomatis (24 jam)"
 PENDING_EXPIRED_REASON = "Kedaluwarsa: tidak dibayar dalam 24 jam"
 
 
-def _run(name: str, fn) -> dict:
-    """Jalankan fn(cursor, conn) dalam satu transaksi DB, log & kembalikan hasil."""
+def _run(name: str, fn, attempts: int = 3) -> dict:
+    """Jalankan fn(cursor, conn) dalam satu transaksi DB, log & kembalikan hasil.
+    Deadlock / lock wait timeout (bentrok dengan aksi user) → rollback & ulangi."""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
-        result = fn(cursor, conn)
-        conn.commit()
-        logger.info("%s done — %s", name, result)
-        return result
-    except Exception as e:
-        conn.rollback()
-        logger.error("Error in %s: %s", name, e, exc_info=True)
-        return {"error": str(e)}
+        for attempt in range(attempts):
+            try:
+                result = fn(cursor, conn)
+                conn.commit()
+                logger.info("%s done — %s", name, result)
+                return result
+            except Exception as e:
+                conn.rollback()
+                if attempt < attempts - 1 and is_retryable_lock_error(e):
+                    logger.warning("%s: lock conflict, retry %d — %s", name, attempt + 1, e)
+                    time.sleep(1 + attempt)
+                    continue
+                logger.error("Error in %s: %s", name, e, exc_info=True)
+                return {"error": str(e)}
     finally:
         cursor.close()
         conn.close()
+
+
+def is_retryable_lock_error(e: Exception) -> bool:
+    """InnoDB deadlock (1213) / lock wait timeout (1205)."""
+    return isinstance(e, OperationalError) and bool(e.args) and e.args[0] in (1213, 1205)
 
 
 # ─────────────────────────────────────────────
@@ -91,6 +106,16 @@ def job_auto_no_show() -> dict:
         class_count = cursor.rowcount
         cursor.execute(
             """
+            SELECT DISTINCT member_pt_session_id FROM pt_bookings
+            WHERE status = 'booked' AND TIMESTAMP(booking_date, end_time) < %s
+              AND member_pt_session_id IS NOT NULL
+            ORDER BY member_pt_session_id
+            """,
+            (now,),
+        )
+        package_ids = [r["member_pt_session_id"] for r in cursor.fetchall()]
+        cursor.execute(
+            """
             UPDATE pt_bookings
             SET status = 'no_show',
                 notes = CONCAT_WS(' | ', NULLIF(notes, ''), 'No-show otomatis (tidak ditandai hadir)'),
@@ -100,7 +125,13 @@ def job_auto_no_show() -> dict:
             """,
             (now, now),
         )
-        return {"class_no_show": class_count, "pt_no_show": cursor.rowcount}
+        pt_count = cursor.rowcount
+        # Paket yang sesinya habis lewat no-show langsung 'completed' (sama dengan
+        # jalur no-show manual), tidak menunggu job expire_pt_packages
+        from app.services.pt_service import refresh_package_status
+        for pid in package_ids:
+            refresh_package_status(cursor, pid)
+        return {"class_no_show": class_count, "pt_no_show": pt_count}
     return _run("job_auto_no_show", _do)
 
 
@@ -151,15 +182,7 @@ def job_expire_pt_packages() -> dict:
     """
     def _do(cursor, conn):
         today = date.today()
-        cursor.execute(
-            """
-            UPDATE member_pt_sessions
-            SET status = 'expired', updated_at = %s
-            WHERE status = 'active' AND expire_date < %s
-            """,
-            (datetime.now(), today),
-        )
-        expired = cursor.rowcount
+        # Selesai dulu (sesi habis = 'completed', bukan 'expired'), baru yang kedaluwarsa
         cursor.execute(
             """
             UPDATE member_pt_sessions s
@@ -173,7 +196,16 @@ def job_expire_pt_packages() -> dict:
             """,
             (datetime.now(),),
         )
-        return {"expired": expired, "completed": cursor.rowcount}
+        completed = cursor.rowcount
+        cursor.execute(
+            """
+            UPDATE member_pt_sessions
+            SET status = 'expired', updated_at = %s
+            WHERE status = 'active' AND expire_date < %s
+            """,
+            (datetime.now(), today),
+        )
+        return {"expired": cursor.rowcount, "completed": completed}
     return _run("job_expire_pt_packages", _do)
 
 
@@ -377,8 +409,50 @@ def job_auto_attend() -> dict:
             except HTTPException:
                 conn.rollback()
                 result["skipped"] += 1
+            except OperationalError as e:
+                # Deadlock / lock timeout dengan scan QR / booking: lewati booking ini
+                # saja (dicoba lagi 5 menit kemudian), kandidat lain tetap diproses
+                if not is_retryable_lock_error(e):
+                    raise
+                conn.rollback()
+                result["skipped"] += 1
         return result
     return _run("job_auto_attend", _do)
+
+
+# ─────────────────────────────────────────────
+# PENYAPU WAITLIST — tiap 5 menit
+# ─────────────────────────────────────────────
+def job_promote_open_waitlists() -> dict:
+    """Sesi kelas mendatang yang punya kursi kosong TAPI masih ada antrean waitlist
+    (mis. promosi setelah pembatalan / freeze gagal karena bentrok lock) → promosikan.
+    Satu transaksi per sesi (retry saat deadlock), sama dengan promosi biasa."""
+    from app.routers.cms.memberships import promote_sessions_after_commit
+    from app.routers.member.classes import OCCUPYING_STATUSES_SQL
+
+    def _do(cursor, conn):
+        cursor.execute(
+            f"""
+            SELECT w.schedule_id, w.class_date
+            FROM class_waitlist w
+            JOIN class_schedules cs ON cs.id = w.schedule_id AND cs.is_active = 1
+            WHERE w.status = 'waiting'
+              AND TIMESTAMP(w.class_date, cs.start_time) > NOW()
+            GROUP BY w.schedule_id, w.class_date, cs.capacity
+            HAVING (
+                SELECT COUNT(*) FROM class_bookings cb
+                WHERE cb.schedule_id = w.schedule_id AND cb.class_date = w.class_date
+                  AND cb.status IN {OCCUPYING_STATUSES_SQL}
+            ) < cs.capacity
+            """
+        )
+        sessions = {(r["schedule_id"], r["class_date"]) for r in cursor.fetchall()}
+        conn.commit()
+        if not sessions:
+            return {"sessions": 0, "promoted": 0}
+        res = promote_sessions_after_commit(conn, cursor, sessions, "penyapu waitlist")
+        return {"sessions": len(sessions), **res}
+    return _run("job_promote_open_waitlists", _do)
 
 
 # ─────────────────────────────────────────────

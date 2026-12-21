@@ -456,7 +456,7 @@ def reassign_member_pt_trainer(
         cursor.execute(
             """
             SELECT t.id, u.name FROM trainers t JOIN users u ON t.user_id = u.id
-            WHERE t.id = %s AND t.is_active = 1 FOR UPDATE
+            WHERE t.id = %s AND t.is_active = 1 FOR UPDATE OF t
             """,
             (request.trainer_id,),
         )

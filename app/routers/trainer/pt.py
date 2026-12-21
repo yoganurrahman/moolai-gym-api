@@ -234,7 +234,8 @@ def complete_pt_session(
             )
 
         notes = request.notes if request else None
-        resolve_pt_booking(cursor, booking, "attended", by_user_id=auth["user_id"], notes=notes)
+        resolve_pt_booking(cursor, booking, "attended", by_user_id=auth["user_id"], notes=notes,
+                           trainer_id=trainer_id)
 
         cursor.execute(
             "SELECT remaining_sessions FROM member_pt_sessions WHERE id = %s",
@@ -296,7 +297,7 @@ def mark_no_show(booking_id: int, auth: dict = Depends(verify_bearer_token)):
             )
 
         # Session already consumed at booking time - no-show does not refund
-        resolve_pt_booking(cursor, booking, "no_show", by_user_id=auth["user_id"])
+        resolve_pt_booking(cursor, booking, "no_show", by_user_id=auth["user_id"], trainer_id=trainer_id)
 
         conn.commit()
 

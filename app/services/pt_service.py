@@ -7,7 +7,7 @@ commits / rolls back. Rules implemented here:
   earliest expiry first; trainer derived from the package
 - session duration from pt_packages.session_duration
 - standard overlap test `start < new_end AND end > new_start` for trainer & member
-- concurrency: package row FOR UPDATE + trainer/member row lock + conditional
+- concurrency: lock order member → package → trainer (FOR UPDATE) + conditional
   `used_sessions < total_sessions` update with rowcount check
 - package status: `completed` only when remaining = 0 AND no `booked` bookings;
   re-activated (completed -> active) when a session is refunded and not expired
@@ -161,7 +161,7 @@ def select_package_for_booking(cursor, *, user_id: int, booking_date: date,
           AND (mps.trainer_id = %s OR mps.trainer_id IS NULL)
         ORDER BY (mps.id = %s) DESC, mps.expire_date ASC, mps.id ASC
         LIMIT 1
-        FOR UPDATE
+        FOR UPDATE OF mps
         """,
         (user_id, booking_date, trainer_id, requested_id or 0),
     )
@@ -206,6 +206,14 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
         if booking_date > date.today() + timedelta(days=max_days):
             raise _bad_request("TOO_FAR_ADVANCE", f"Booking PT maksimal H-{max_days}")
 
+    # Urutan lock (sama dengan check-in / kehadiran): member → paket → trainer.
+    # Member dikunci pertama supaya tidak terbalik dengan jalur QR / wajah
+    # (lock_user → booking → paket).
+    cursor.execute("SELECT id, name FROM users WHERE id = %s FOR UPDATE", (user_id,))
+    member = cursor.fetchone()
+    if not member:
+        raise _bad_request("USER_NOT_FOUND", "Member tidak ditemukan", status.HTTP_404_NOT_FOUND)
+
     # 1) lock the package row
     pkg = select_package_for_booking(
         cursor, user_id=user_id, booking_date=booking_date,
@@ -217,7 +225,7 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
     cursor.execute(
         """
         SELECT t.id, t.is_active, u.name FROM trainers t JOIN users u ON t.user_id = u.id
-        WHERE t.id = %s FOR UPDATE
+        WHERE t.id = %s FOR UPDATE OF t
         """,
         (resolved_trainer_id,),
     )
@@ -231,12 +239,6 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
     )
     if not cursor.fetchone():
         raise _bad_request("TRAINER_NOT_IN_BRANCH", "Trainer tidak tersedia di cabang ini")
-
-    # 3) lock member row (serializes member overlap checks across packages/trainers)
-    cursor.execute("SELECT id, name FROM users WHERE id = %s FOR UPDATE", (user_id,))
-    member = cursor.fetchone()
-    if not member:
-        raise _bad_request("USER_NOT_FOUND", "Member tidak ditemukan", status.HTTP_404_NOT_FOUND)
 
     end = compute_end_time(start, int(pkg["session_duration"] or 60))
 
@@ -329,7 +331,7 @@ def cancel_pt_booking(cursor, booking_id: int, *, reason: Optional[str] = None, 
         SELECT pb.id, pb.member_pt_session_id, pb.user_id, pb.trainer_id, pb.branch_id,
                pb.booking_date, pb.start_time, u.name AS member_name
         FROM pt_bookings pb LEFT JOIN users u ON u.id = pb.user_id
-        WHERE pb.id = %s FOR UPDATE
+        WHERE pb.id = %s FOR UPDATE OF pb
         """,
         (booking_id,),
     )
@@ -347,14 +349,17 @@ def cancel_pt_booking(cursor, booking_id: int, *, reason: Optional[str] = None, 
     if cursor.rowcount != 1:
         return False
     if refund:
+        # Paket yang sudah kedaluwarsa tidak menerima sesi kembali (tidak bisa dipakai lagi)
         cursor.execute(
             """
             UPDATE member_pt_sessions
             SET used_sessions = used_sessions - 1, updated_at = %s
             WHERE id = %s AND used_sessions > 0
+              AND status <> 'expired' AND expire_date >= CURDATE()
             """,
             (now, row["member_pt_session_id"]),
         )
+        refund = cursor.rowcount == 1
     refresh_package_status(cursor, row["member_pt_session_id"])
 
     if cancelled_by != "silent":
@@ -380,32 +385,34 @@ def cancel_pt_booking(cursor, booking_id: int, *, reason: Optional[str] = None, 
 
 
 def resolve_pt_booking(cursor, booking: dict, new_status: str, *, by_user_id: int,
-                       notes: Optional[str] = None) -> None:
-    """Mark a `booked` booking attended / no_show (session already deducted at booking)."""
+                       notes: Optional[str] = None, trainer_id: Optional[int] = None) -> None:
+    """Mark a `booked` booking attended / no_show (session already deducted at booking).
+    trainer_id → update hanya bila booking masih milik trainer itu (atomik dengan reassign)."""
     if new_status not in ("attended", "no_show"):
         raise ValueError(new_status)
     if datetime.now() < booking_start_dt(booking):
         label = "hadir" if new_status == "attended" else "no-show"
         raise _bad_request("SESSION_NOT_STARTED", f"Tidak bisa menandai {label}, sesi PT belum dimulai")
     now = datetime.now()
+    owner_sql, owner_params = ("AND trainer_id = %s", [trainer_id]) if trainer_id else ("", [])
     if new_status == "attended":
         cursor.execute(
-            """
+            f"""
             UPDATE pt_bookings
             SET status = 'attended', attended_at = %s, completed_by = %s,
                 notes = COALESCE(%s, notes), updated_at = %s
-            WHERE id = %s AND status = 'booked'
+            WHERE id = %s AND status = 'booked' {owner_sql}
             """,
-            (now, by_user_id, notes, now, booking["id"]),
+            [now, by_user_id, notes, now, booking["id"]] + owner_params,
         )
     else:
         cursor.execute(
-            """
+            f"""
             UPDATE pt_bookings
             SET status = 'no_show', completed_by = %s, notes = COALESCE(%s, notes), updated_at = %s
-            WHERE id = %s AND status = 'booked'
+            WHERE id = %s AND status = 'booked' {owner_sql}
             """,
-            (by_user_id, notes, now, booking["id"]),
+            [by_user_id, notes, now, booking["id"]] + owner_params,
         )
     if cursor.rowcount != 1:
         raise _bad_request("BOOKING_NOT_FOUND", "Booking tidak ditemukan atau sudah diproses", status.HTTP_409_CONFLICT)
