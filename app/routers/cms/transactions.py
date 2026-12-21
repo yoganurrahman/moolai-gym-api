@@ -171,7 +171,14 @@ PACKAGE_ITEM_TYPES = ("membership", "class_pass", "pt_package")
 # dibedakan lewat kolom failure_type.
 FAILURE_REJECTED = "rejected"   # ditolak admin (reject-payment)
 FAILURE_CANCELLED = "cancelled"  # dibatalkan member sendiri
-FAILURE_EXPIRED = "expired"     # kedaluwarsa 48 jam (job domain F)
+FAILURE_EXPIRED = "expired"     # kedaluwarsa 24 jam (job domain F)
+
+
+# Kolom uang per baris item (dikonversi Decimal → float di respons)
+ITEM_MONEY_KEYS = (
+    "unit_price", "discount_value", "discount_amount", "subtotal",
+    "trx_discount_amount", "promo_discount_amount", "voucher_discount_amount", "net_amount",
+)
 
 
 def _parse_json(value, default=None):
@@ -290,11 +297,30 @@ def _compute_discount(dtype, discount_value, max_discount, applicable_subtotal, 
     return max(0.0, d)
 
 
+def _allocate_whole(amount, weights):
+    """Bagi `amount` (rupiah utuh) proporsional ke `weights` dalam rupiah utuh
+    (metode sisa terbesar) — jumlah hasil selalu == amount."""
+    amount = int(round(amount))
+    total = sum(max(0.0, w) for w in weights)
+    if amount <= 0 or total <= 0:
+        return [0.0] * len(weights)
+    raw = [amount * max(0.0, w) / total for w in weights]
+    base = [int(r) for r in raw]
+    left = amount - sum(base)
+    order = sorted(range(len(raw)), key=lambda k: raw[k] - base[k], reverse=True)
+    for k in order[:left]:
+        base[k] += 1
+    return [float(b) for b in base]
+
+
 def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo_ids, voucher_codes, lock: bool = False):
     """Hitung diskon promo + voucher (bertingkat per item) di atas base_amount.
 
-    - is_stackable=0 → hanya berlaku sendirian; dipilih kombinasi dengan
-      potongan terbesar, sisanya ditolak dengan alasan.
+    - is_stackable=0 → tidak bisa digabung DI ITEM YANG SAMA: tidak boleh
+      berbagi baris item dengan promo/voucher lain (baris berbeda boleh).
+      Dipilih kombinasi sah dengan potongan terbesar, sisanya ditolak dengan
+      alasan. Potongan dibagi ke baris item dalam rupiah utuh
+      (`item_allocations`).
 
     - promo_ids / voucher_codes dideduplikasi di sini.
     - Kuota (usage_limit), per_user_limit dan is_single_use menghitung juga
@@ -443,76 +469,120 @@ def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo
         })
 
     # ---------- Pilih kombinasi ----------
-    # Promo/voucher "tidak bisa digabung" hanya berlaku sendirian. Bandingkan
-    # (a) semua yang bisa digabung, dan (b) tiap yang tidak bisa digabung
-    # sendirian → pakai potongan terbesar.
-    item_amounts = [float(i["subtotal"]) for i in transaction_items]
-    items_total = sum(item_amounts)
-    factor = (float(base_amount) / items_total) if items_total > 0 else 0.0
-    base_item_amounts = [a * factor for a in item_amounts]
+    # "Tidak bisa digabung" berlaku PER ITEM: promo/voucher is_stackable=0 tidak
+    # boleh berbagi baris item dengan promo/voucher lain; di baris berbeda boleh.
+    # Dari semua kombinasi yang sah dipilih potongan terbesar. Promo dipakai
+    # utuh atau tidak sama sekali (syarat & batas maks dihitung dari cakupannya).
+    n_items = len(transaction_items)
+    if transaction_items and all("_base" in i for i in transaction_items):
+        base_item_amounts = [float(i["_base"]) for i in transaction_items]
+    else:
+        item_amounts = [float(i["subtotal"]) for i in transaction_items]
+        items_total = sum(item_amounts)
+        factor = (float(base_amount) / items_total) if items_total > 0 else 0.0
+        base_item_amounts = [a * factor for a in item_amounts]
+
+    for c in candidates:
+        if c["restricted"]:
+            c["idx"] = frozenset(k for k, it in enumerate(transaction_items) if it in c["matched"])
+        else:
+            c["idx"] = frozenset(range(n_items))
+
+    def conflicts(a, b):
+        return (not a["stackable"] or not b["stackable"]) and bool(a["idx"] & b["idx"])
 
     def evaluate(option):
         """Potongan bertingkat per item: tiap promo/voucher dihitung dari sisa
-        harga item yang dicakupnya (setelah potongan sebelumnya)."""
+        harga item yang dicakupnya (setelah potongan sebelumnya), lalu dibagi
+        ke baris-baris itu dalam rupiah utuh."""
         rem = list(base_item_amounts)
         applied, zero = [], []
         for c in option:
-            if c["restricted"]:
-                idx = [k for k, it in enumerate(transaction_items) if it in c["matched"]]
-            else:
-                idx = list(range(len(transaction_items)))
+            idx = sorted(c["idx"])
             applicable = sum(rem[k] for k in idx) if transaction_items else float(base_amount)
             row = c["row"]
             d = _compute_discount(
                 c["dtype"], row.get("discount_value"), row.get("max_discount"),
-                applicable, c["matched"],
+                applicable, c["matched"] if c["restricted"] else transaction_items,
             )
             # Dibulatkan ke rupiah utuh
             d = float(round(min(d, applicable)))
             if d <= 0:
                 zero.append(c)
                 continue
-            for k in idx:
-                if applicable > 0:
-                    rem[k] -= d * rem[k] / applicable
-            applied.append((c, d))
-        total = round(sum(d for _, d in applied), 2)
+            alloc = {}
+            if transaction_items:
+                if c["dtype"] == "free_item":
+                    # Gratis 1 item → potongan di baris termurah dulu
+                    cheapest = min(idx, key=lambda k: transaction_items[k]["unit_price"])
+                    first = min(d, float(int(rem[cheapest])))
+                    alloc[cheapest] = first
+                    rest = [k for k in idx if k != cheapest]
+                    left = d - first
+                    if left > 0 and rest:
+                        for k, a in zip(rest, _allocate_whole(left, [rem[k] for k in rest])):
+                            alloc[k] = alloc.get(k, 0.0) + a
+                else:
+                    for k, a in zip(idx, _allocate_whole(d, [rem[k] for k in idx])):
+                        alloc[k] = a
+                for k, a in alloc.items():
+                    rem[k] -= a
+            applied.append((c, d, alloc))
+        total = round(sum(d for _, d, _ in applied), 2)
         return total, applied, zero, (sum(rem) if transaction_items else max(0.0, float(base_amount) - total))
 
-    stackables = [c for c in candidates if c["stackable"]]
-    options = []
-    if stackables:
-        options.append(stackables)
-    options += [[c] for c in candidates if not c["stackable"]]
+    if len(candidates) <= 12:
+        # Semua subset yang sah (urutan kandidat dipertahankan: promo → voucher)
+        options = []
+        for mask in range(1, 1 << len(candidates)):
+            opt = [c for b, c in enumerate(candidates) if mask >> b & 1]
+            if all(not conflicts(a, b) for i, a in enumerate(opt) for b in opt[i + 1:]):
+                options.append(opt)
+    else:
+        stackables = [c for c in candidates if c["stackable"]]
+        options = ([stackables] if stackables else []) + [[c] for c in candidates if not c["stackable"]]
 
     best = None
     for opt in options:
         ev = evaluate(opt)
-        # Seri → utamakan kombinasi yang bisa digabung (urutan pertama)
-        if best is None or ev[0] > best[1][0]:
+        # Seri → utamakan yang memakai lebih banyak promo/voucher
+        if best is None or (ev[0], len(ev[1])) > (best[1][0], len(best[1][1])):
             best = (opt, ev)
 
     chosen = best[0] if best else []
     remaining = best[1][3] if best else remaining
     chosen_ids = {id(c) for c in chosen}
+
+    def label_of(c, lower=False):
+        if c["kind"] == "promo":
+            return f"{'promo' if lower else 'Promo'} '{c['name']}'"
+        return f"{'voucher' if lower else 'Voucher'} {c['name']}"
+
+    def item_names(idx):
+        names = [transaction_items[k]["item_name"] for k in sorted(idx)]
+        return ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else "")
+
     for c in candidates:
         if id(c) in chosen_ids:
             continue
-        label = f"Promo '{c['name']}'" if c["kind"] == "promo" else f"Voucher {c['name']}"
-        if not c["stackable"]:
-            msg = f"{label} tidak bisa digabung dengan promo/voucher lain — dipakai kombinasi dengan potongan terbesar"
+        other = next((o for o in chosen if conflicts(c, o)), None)
+        if other is None:
+            msg = f"{label_of(c)} tidak bisa digabung dengan promo/voucher lain — dipakai kombinasi dengan potongan terbesar"
+        elif not c["stackable"]:
+            msg = (f"{label_of(c)} tidak bisa digabung dengan {label_of(other, True)} pada "
+                   f"{item_names(c['idx'] & other['idx'])} — dipakai kombinasi dengan potongan terbesar")
         else:
-            other = chosen[0]
-            other_label = f"promo '{other['name']}'" if other["kind"] == "promo" else f"voucher {other['name']}"
-            msg = f"{label} tidak bisa dipakai bersama {other_label} (tidak bisa digabung)"
+            msg = (f"{label_of(c)} tidak bisa dipakai bersama {label_of(other, True)} pada "
+                   f"{item_names(c['idx'] & other['idx'])} ({label_of(other, True)} tidak bisa digabung)")
         reject(c["kind"], c["id"] if c["kind"] == "promo" else c["code"], c["name"], msg)
 
+    # Rincian potongan per baris item (untuk refund & faktur per baris)
+    result["item_allocations"] = [[] for _ in transaction_items]
     if best:
         for c in best[1][2]:
-            label = f"Promo '{c['name']}'" if c["kind"] == "promo" else f"Voucher {c['name']}"
             reject(c["kind"], c["id"] if c["kind"] == "promo" else c["code"], c["name"],
-                   f"{label} tidak memberikan potongan untuk keranjang ini")
-        for c, d in best[1][1]:
+                   f"{label_of(c)} tidak memberikan potongan untuk keranjang ini")
+        for c, d, alloc in best[1][1]:
             if c["kind"] == "promo":
                 result["promo_discount"] += d
                 result["applied_promo_ids"].append(c["id"])
@@ -521,6 +591,12 @@ def apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo
                 result["voucher_discount"] += d
                 result["applied_voucher_codes"].append(c["code"])
                 result["breakdown"]["vouchers"].append({"id": c["id"], "code": c["code"], "amount": d})
+            for k, a in alloc.items():
+                if a > 0:
+                    entry = {"type": c["kind"], "id": c["id"], "name": c["name"], "amount": a}
+                    if c["kind"] == "voucher":
+                        entry["code"] = c["code"]
+                    result["item_allocations"][k].append(entry)
 
     result["promo_discount"] = round(result["promo_discount"], 2)
     result["voucher_discount"] = round(result["voucher_discount"], 2)
@@ -710,8 +786,9 @@ def price_cart(
         item_total = unit_price * quantity
         item_discount_type = getattr(item, "discount_type", None)
         item_discount_value = getattr(item, "discount_value", None)
-        item_discount_amount = _manual_discount(item_discount_type, item_discount_value, item_total, "item")
-        item_subtotal = round(max(0.0, item_total - item_discount_amount), 2)
+        # Rupiah utuh (total & potongan per baris tanpa sen)
+        item_discount_amount = float(round(_manual_discount(item_discount_type, item_discount_value, item_total, "item")))
+        item_subtotal = float(round(max(0.0, item_total - item_discount_amount)))
         subtotal += item_subtotal
 
         transaction_items.append({
@@ -731,11 +808,29 @@ def price_cart(
     _check_product_stock(cursor, branch_id, product_qty, lock=lock, respect_reservations=respect_reservations)
 
     subtotal = round(subtotal, 2)
-    transaction_discount_amount = _manual_discount(discount_type, discount_value, subtotal, "transaksi")
+    transaction_discount_amount = float(round(_manual_discount(discount_type, discount_value, subtotal, "transaksi")))
+    # Diskon manual level transaksi juga dibagi ke baris item (proporsional)
+    trx_allocs = _allocate_whole(transaction_discount_amount, [i["subtotal"] for i in transaction_items])
+    for item, a in zip(transaction_items, trx_allocs):
+        item["trx_discount_amount"] = a
+        item["_base"] = item["subtotal"] - a
     base_amount = round(max(0.0, subtotal - transaction_discount_amount), 2)
 
     disc = apply_discounts(cursor, transaction_items, base_amount, buyer_user_id, promo_ids, voucher_codes, lock=lock)
-    subtotal_after_discount = disc["remaining"]
+
+    # Potongan per baris: net_amount = dasar pajak baris (jumlahnya == header)
+    for item, allocs in zip(transaction_items, disc["item_allocations"]):
+        item.pop("_base", None)
+        item["promo_discount_amount"] = float(sum(a["amount"] for a in allocs if a["type"] == "promo"))
+        item["voucher_discount_amount"] = float(sum(a["amount"] for a in allocs if a["type"] == "voucher"))
+        breakdown = list(allocs)
+        if item["trx_discount_amount"] > 0:
+            breakdown.insert(0, {"type": "manual", "name": "Diskon transaksi", "amount": item["trx_discount_amount"]})
+        item["item_discount_breakdown"] = breakdown
+        item["net_amount"] = round(
+            item["subtotal"] - item["trx_discount_amount"] - item["promo_discount_amount"] - item["voucher_discount_amount"], 2
+        )
+    subtotal_after_discount = round(sum(i["net_amount"] for i in transaction_items), 2)
 
     tax = load_tax_settings(cursor)
     # Pajak & service dibulatkan ke rupiah utuh (total selalu tanpa sen)
@@ -811,6 +906,11 @@ def quote_response(pricing):
                 "unit_price": i["unit_price"],
                 "discount_amount": i["discount_amount"],
                 "subtotal": i["subtotal"],
+                "trx_discount_amount": i["trx_discount_amount"],
+                "promo_discount_amount": i["promo_discount_amount"],
+                "voucher_discount_amount": i["voucher_discount_amount"],
+                "net_amount": i["net_amount"],
+                "discount_breakdown": i["item_discount_breakdown"],
                 "trainer_id": i["trainer_id"],
             }
             for i in pricing["transaction_items"]
@@ -862,13 +962,18 @@ def insert_transaction(cursor, pricing, *, branch_id, branch_code, buyer_user_id
             """
             INSERT INTO transaction_items
             (transaction_id, item_type, item_id, item_name, quantity, unit_price,
-             discount_type, discount_value, discount_amount, subtotal, metadata, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             discount_type, discount_value, discount_amount, subtotal,
+             trx_discount_amount, promo_discount_amount, voucher_discount_amount, net_amount,
+             discount_breakdown, metadata, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 transaction_id, item["item_type"], item["item_id"], item["item_name"], item["quantity"],
                 item["unit_price"], item["discount_type"], item["discount_value"], item["discount_amount"],
-                item["subtotal"], json.dumps(metadata, default=str), now,
+                item["subtotal"], item["trx_discount_amount"], item["promo_discount_amount"],
+                item["voucher_discount_amount"], item["net_amount"],
+                json.dumps(item["item_discount_breakdown"]) if item["item_discount_breakdown"] else None,
+                json.dumps(metadata, default=str), now,
             ),
         )
     return transaction_id, transaction_code
@@ -1105,9 +1210,10 @@ def get_my_transaction_history(
                     trx[key] = float(trx[key])
 
             for item in trx["items"]:
-                for key in ["unit_price", "discount_value", "discount_amount", "subtotal"]:
-                    if item.get(key):
+                for key in ITEM_MONEY_KEYS:
+                    if item.get(key) is not None:
                         item[key] = float(item[key])
+                item["discount_breakdown"] = _parse_json(item.get("discount_breakdown"))
 
         return {
             "success": True,
@@ -1187,9 +1293,10 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
         transaction["payment_submitted"] = bool(transaction.get("payment_submitted_at") or transaction.get("payment_proof"))
 
         for item in transaction["items"]:
-            for key in ["unit_price", "discount_value", "discount_amount", "subtotal"]:
-                if item.get(key):
+            for key in ITEM_MONEY_KEYS:
+                if item.get(key) is not None:
                     item[key] = float(item[key])
+            item["discount_breakdown"] = _parse_json(item.get("discount_breakdown"))
 
         return {
             "success": True,
@@ -1408,7 +1515,11 @@ def _build_refund_preview(cursor, transaction: dict) -> dict:
 
     cursor.execute("SELECT * FROM transaction_items WHERE transaction_id = %s ORDER BY id", (transaction_id,))
     items = cursor.fetchall()
-    subtotal_sum = sum(float(i["subtotal"] or 0) for i in items)
+    # Bobot = harga bersih per baris (setelah semua potongan); data lama → subtotal
+    def _net(i):
+        return float(i["net_amount"]) if i.get("net_amount") is not None else float(i["subtotal"] or 0)
+
+    subtotal_sum = sum(_net(i) for i in items)
 
     cursor.execute("SELECT * FROM member_memberships WHERE transaction_id = %s", (transaction_id,))
     memberships = cursor.fetchall()
@@ -1419,7 +1530,7 @@ def _build_refund_preview(cursor, transaction: dict) -> dict:
 
     result_items = []
     for item in items:
-        share = paid * float(item["subtotal"] or 0) / subtotal_sum if subtotal_sum > 0 else 0.0
+        share = paid * _net(item) / subtotal_sum if subtotal_sum > 0 else 0.0
         metadata = _parse_json(item.get("metadata"), {}) or {}
         details = metadata.get("details", {}) or {}
         qty = max(1, int(item.get("quantity") or 1))
@@ -1901,7 +2012,9 @@ def inclusive_end_date(start: date, days: int) -> date:
 
 def _item_paid_share(item: dict, transaction: dict) -> float:
     """Bagian item dari total setelah diskon level transaksi (manual/promo/voucher),
-    sebelum pajak. Fallback: subtotal item."""
+    sebelum pajak = net_amount baris. Data lama: proporsional subtotal."""
+    if item.get("net_amount") is not None:
+        return float(item["net_amount"])
     item_subtotal = float(item.get("subtotal") or 0)
     trx_subtotal = float(transaction.get("subtotal") or 0)
     after = transaction.get("subtotal_after_discount")

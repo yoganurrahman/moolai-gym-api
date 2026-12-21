@@ -49,12 +49,12 @@ def start_scheduler():
             misfire_grace_time=3600,
         )
 
-    # Transaksi pending 48 jam: cek tiap jam agar kedaluwarsa tepat waktu
+    # Transaksi pending 24 jam: cek tiap jam agar kedaluwarsa tepat waktu
     scheduler.add_job(
         JOBS["expire_pending_transactions"],
         trigger=CronTrigger(minute=50),
         id="expire_pending_transactions",
-        name="Expire transaksi member pending > 48 jam",
+        name="Expire transaksi member pending > 24 jam",
         replace_existing=True,
         coalesce=True,
         misfire_grace_time=3600,

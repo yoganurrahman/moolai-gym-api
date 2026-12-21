@@ -444,7 +444,7 @@ def job_auto_renew_memberships() -> dict:
                     branch_id, m["user_id"], "Perpanjangan Otomatis Membership",
                     f"Tagihan perpanjangan {m['package_name']} sebesar "
                     f"Rp {int(grand_total):,}".replace(",", ".")
-                    + " telah dibuat. Silakan lakukan pembayaran dalam 48 jam.",
+                    + " telah dibuat. Silakan lakukan pembayaran dalam 24 jam.",
                     json.dumps({"action": "view_transaction", "kind": "membership_auto_renew",
                                 "transaction_id": transaction_id, "membership_id": m["id"]}),
                     datetime.now(),
@@ -506,7 +506,7 @@ def _send_auto_renew_notification(to_email: str, username: str, package_name: st
                     <p><strong>Biaya:</strong> {price_formatted}</p>
                     <p><strong>Status:</strong> Menunggu Pembayaran</p>
                 </div>
-                <p>Silakan lakukan pembayaran melalui aplikasi dalam 48 jam. Membership baru akan aktif
+                <p>Silakan lakukan pembayaran melalui aplikasi dalam 24 jam. Membership baru akan aktif
                    setelah pembayaran disetujui dan dimulai sehari setelah membership Anda saat ini berakhir.</p>
                 <p>Jika Anda ingin membatalkan auto-renew, Anda bisa menonaktifkannya melalui aplikasi.</p>
                 <p>Salam sehat,<br><strong>Tim Moolai Gym</strong></p>

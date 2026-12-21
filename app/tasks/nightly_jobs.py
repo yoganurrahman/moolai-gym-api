@@ -4,7 +4,7 @@ Nightly housekeeping jobs (semua idempotent, mengembalikan dict jumlah perubahan
   - job_auto_no_show              : booking kelas/PT yang masih 'booked' setelah jam selesai -> 'no_show' (tanpa refund)
   - job_expire_class_passes       : class pass expired / completed
   - job_expire_pt_packages        : paket PT expired / completed
-  - job_expire_pending_transactions: transaksi 'pending' (member & POS non-tunai) > 48 jam tanpa bukti bayar -> 'failed'
+  - job_expire_pending_transactions: transaksi 'pending' (member & POS non-tunai) > 24 jam tanpa bukti bayar -> 'failed'
   - job_resume_paused_subscriptions: subscription 'paused' dengan paused_until <= hari ini -> 'active'
   - job_expire_class_waitlist     : waitlist kelas 'waiting' yang kelasnya sudah mulai -> 'expired'
   - job_auto_attend               : (tiap 5 menit) booking hari ini yang jendela kehadirannya terbuka
@@ -19,10 +19,10 @@ from app.db import get_db_connection
 
 logger = logging.getLogger(__name__)
 
-PENDING_TRANSACTION_TTL_HOURS = 48
+PENDING_TRANSACTION_TTL_HOURS = 24
 PENDING_EXPIRED_STATUS = "failed"
-PENDING_EXPIRED_NOTE = "Kedaluwarsa otomatis (48 jam)"
-PENDING_EXPIRED_REASON = "Kedaluwarsa: tidak dibayar dalam 48 jam"
+PENDING_EXPIRED_NOTE = "Kedaluwarsa otomatis (24 jam)"
+PENDING_EXPIRED_REASON = "Kedaluwarsa: tidak dibayar dalam 24 jam"
 
 
 def _run(name: str, fn) -> dict:
@@ -186,16 +186,16 @@ def _transaction_columns(cursor) -> set:
 
 def job_expire_pending_transactions() -> dict:
     """
-    Transaksi 'pending' lebih dari 48 jam dan BELUM submit pembayaran -> payment_status 'failed':
+    Transaksi 'pending' lebih dari 24 jam dan BELUM submit pembayaran -> payment_status 'failed':
       - dibuat member sendiri (staff_id NULL, user_id ada — termasuk tagihan auto-renew)
       - dibuat staff di POS (staff_id ada; non-tunai yang tidak pernah di-approve —
         POS tunai langsung 'paid' sehingga tidak pernah pending).
 
     Mengikuti STATUS CONTRACT domain A (sql/migrations/20261219_a_transactions.sql):
-      failure_type='expired', failure_reason='Kedaluwarsa: tidak dibayar dalam 48 jam',
+      failure_type='expired', failure_reason='Kedaluwarsa: tidak dibayar dalam 24 jam',
       failed_at=NOW(); "belum submit" = payment_submitted_at IS NULL (dan tanpa bukti).
     Jika kolom-kolom itu belum ada (migrasi A belum dijalankan) -> fallback:
-      notes += 'Kedaluwarsa otomatis (48 jam)', "belum submit" = updated_at IS NULL.
+      notes += 'Kedaluwarsa otomatis (24 jam)', "belum submit" = updated_at IS NULL.
 
     Promo/voucher & stok: tidak ada yang perlu dilepas — "reservasi" kuota promo/voucher
     dan stok produk adalah transaksi pending itu sendiri dan berhenti dihitung begitu

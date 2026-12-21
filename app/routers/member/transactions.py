@@ -241,7 +241,7 @@ def submit_payment(
     - Semua metode boleh melampirkan bukti (JPG/PNG/WebP, maks 5MB).
     - Tunai: bukti wajib (aturan lama).
     - Selalu mengisi payment_submitted_at → admin tahu member sudah submit dan
-      transaksi tidak ikut kedaluwarsa otomatis 48 jam.
+      transaksi tidak ikut kedaluwarsa otomatis 24 jam.
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -630,11 +630,40 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
         # Get items
         cursor.execute(
             """
-            SELECT item_type, item_id, item_name, item_description, quantity, unit_price,
-                   discount_type, discount_value, discount_amount, subtotal,
-                   JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.trainer_id')) AS trainer_id
-            FROM transaction_items
-            WHERE transaction_id = %s
+            SELECT ti.item_type, ti.item_id, ti.item_name, ti.item_description, ti.quantity,
+                   ti.unit_price, ti.discount_type, ti.discount_value, ti.discount_amount, ti.subtotal,
+                   ti.trx_discount_amount, ti.promo_discount_amount, ti.voucher_discount_amount,
+                   ti.net_amount, ti.discount_breakdown,
+                   JSON_UNQUOTE(JSON_EXTRACT(ti.metadata, '$.trainer_id')) AS trainer_id,
+                   -- Gambar untuk kartu item: produk → foto produk, paket kelas → foto
+                   -- jenis kelas, paket PT → foto trainer; membership tanpa gambar.
+                   CASE ti.item_type
+                     WHEN 'product' THEN COALESCE(
+                       (SELECT i.file_path FROM images i
+                        WHERE i.category = 'product' AND i.reference_id = ti.item_id AND i.is_active = 1
+                        ORDER BY i.sort_order, i.id LIMIT 1),
+                       (SELECT p.image FROM products p WHERE p.id = ti.item_id))
+                     WHEN 'rental' THEN
+                       (SELECT i.file_path FROM images i
+                        WHERE i.category = 'product' AND i.reference_id = ti.item_id AND i.is_active = 1
+                        ORDER BY i.sort_order, i.id LIMIT 1)
+                     WHEN 'class_pass' THEN
+                       (SELECT i.file_path FROM class_packages cp
+                        JOIN images i ON i.category = 'class' AND i.reference_id = cp.class_type_id
+                                     AND i.is_active = 1
+                        WHERE cp.id = ti.item_id
+                        ORDER BY i.sort_order, i.id LIMIT 1)
+                     WHEN 'pt_package' THEN
+                       (SELECT i.file_path FROM pt_packages pp
+                        JOIN images i ON i.category = 'pt' AND i.is_active = 1
+                                     AND i.reference_id = COALESCE(
+                                       JSON_UNQUOTE(JSON_EXTRACT(ti.metadata, '$.trainer_id')),
+                                       pp.trainer_id)
+                        WHERE pp.id = ti.item_id
+                        ORDER BY i.sort_order, i.id LIMIT 1)
+                   END AS image
+            FROM transaction_items ti
+            WHERE ti.transaction_id = %s
             """,
             (transaction_id,),
         )
@@ -644,6 +673,13 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
             item["unit_price"] = float(item["unit_price"]) if item.get("unit_price") else 0
             item["discount_amount"] = float(item["discount_amount"]) if item.get("discount_amount") else 0
             item["subtotal"] = float(item["subtotal"]) if item.get("subtotal") else 0
+            for key in ("trx_discount_amount", "promo_discount_amount", "voucher_discount_amount"):
+                item[key] = float(item[key] or 0)
+            item["net_amount"] = float(item["net_amount"]) if item.get("net_amount") is not None else item["subtotal"]
+            try:
+                item["discount_breakdown"] = json.loads(item["discount_breakdown"]) if item.get("discount_breakdown") else []
+            except (json.JSONDecodeError, TypeError):
+                item["discount_breakdown"] = []
             tid = item.get("trainer_id")
             item["trainer_id"] = int(tid) if tid not in (None, "", "null") else None
 
@@ -653,6 +689,21 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
             transaction["discount_breakdown"] = json.loads(transaction["discount_breakdown"]) if transaction.get("discount_breakdown") else None
         except (json.JSONDecodeError, TypeError):
             transaction["discount_breakdown"] = None
+
+        # Transaksi lama tanpa breakdown → tetap tampilkan NAMA promo (bukan "#id")
+        if not transaction["discount_breakdown"] and transaction.get("promo_ids"):
+            try:
+                pids = [int(x) for x in json.loads(transaction["promo_ids"]) if x is not None]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pids = []
+            if pids:
+                ph = ",".join(["%s"] * len(pids))
+                cursor.execute(f"SELECT id, name FROM promos WHERE id IN ({ph})", pids)
+                names = {r["id"]: r["name"] for r in cursor.fetchall()}
+                transaction["discount_breakdown"] = {
+                    "promos": [{"id": pid, "name": names.get(pid) or "Promo", "amount": None} for pid in pids],
+                    "vouchers": [],
+                }
 
         return {
             "success": True,
