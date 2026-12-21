@@ -9,9 +9,12 @@ router = APIRouter(prefix="/api/cms", dependencies=[Depends(require_cms_access)]
 from . import (
     users, roles, permissions, packages, products,
     memberships, checkins, classes, trainers, pt,
-    transactions, subscriptions, reports, branches, settings, promos, face, audit
+    transactions, subscriptions, reports, branches, settings, promos, face, audit,
+    branch_closures,
 )
 
+# Sebelum branches: /branches/closures jangan tertangkap /branches/{branch_id}
+router.include_router(branch_closures.router)
 router.include_router(branches.router)
 router.include_router(users.router)
 router.include_router(roles.router)

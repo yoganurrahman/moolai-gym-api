@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends, Query
 from pydantic import BaseModel, Field
 
+from app.services.branch_closure import closed_dates
 from app.db import get_db_connection
 from app.middleware import verify_bearer_token, get_branch_id, require_branch_id
 from app.services.pt_service import (
@@ -398,12 +399,13 @@ def get_trainers_availability_summary(
 
         now = datetime.now()
         dates = [date_from + timedelta(days=i) for i in range(days)]
+        closed = closed_dates(cursor, branch_id, date_from, date_to)
         result = []
         for t in trainers:
             duration = duration_by_trainer.get(t["id"]) or any_trainer_duration or 60
             per_day = []
             for d in dates:
-                if d > last_bookable:
+                if d > last_bookable or d in closed:
                     slots = []
                 else:
                     busy = busy_trainer.get((t["id"], d), []) + busy_me.get(d, [])
@@ -414,6 +416,7 @@ def get_trainers_availability_summary(
                     "date": str(d),
                     "free_slots_count": len(slots),
                     "free_slots": slots,
+                    "closed_reason": closed.get(d),
                 })
             first = per_day[0]
             result.append({

@@ -27,6 +27,8 @@ from typing import Optional
 
 from fastapi import HTTPException, status
 
+from app.services.branch_closure import ensure_branch_open
+
 # SQL fragment: satu-satunya definisi "sedang di gym"
 OPEN_GYM_CHECKIN_SQL = "checkin_type = 'gym' AND checkout_time IS NULL"
 
@@ -209,6 +211,7 @@ def perform_gym_checkin(cursor, user_id: int, branch_id: int, checked_in_by: Opt
     Return: checkin_id, checkin_time, membership, visit_remaining (None = bukan paket visit),
     visit_deducted (bool), visit_note (teks untuk ditampilkan / None).
     """
+    ensure_branch_open(cursor, branch_id, date.today(), "Check-in")
     check_cooldown(cursor, user_id, subject)
     membership = find_valid_membership(cursor, user_id, for_update=True, subject=subject)
     now = datetime.now()

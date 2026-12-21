@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from pymysql.err import IntegrityError, OperationalError
 
 from app.db import get_db_connection
+from app.services.branch_closure import closed_reason, closures_between, ensure_branch_open
 from app.services.notify import fmt_when, notify
 from app.middleware import verify_bearer_token, get_branch_id
 
@@ -306,7 +307,27 @@ def get_cancelled_sessions(cursor, schedule_ids, date_from: date, date_to: date)
         """,
         list(schedule_ids) + [date_from, date_to],
     )
-    return {(r["schedule_id"], str(r["class_date"])): r["reason"] for r in cursor.fetchall()}
+    out = {(r["schedule_id"], str(r["class_date"])): r["reason"] for r in cursor.fetchall()}
+
+    # Tanggal tutup cabang → sesi di hari itu dianggap dibatalkan
+    cursor.execute(
+        f"SELECT id, branch_id FROM class_schedules WHERE id IN ({placeholders})",
+        list(schedule_ids),
+    )
+    by_branch = {}
+    for r in cursor.fetchall():
+        by_branch.setdefault(r["branch_id"], []).append(r["id"])
+    for row in closures_between(cursor, by_branch.keys(), date_from, date_to):
+        targets = (
+            [sid for ids in by_branch.values() for sid in ids]
+            if row["branch_id"] is None else by_branch.get(row["branch_id"], [])
+        )
+        d = max(row["start_date"], date_from)
+        while d <= min(row["end_date"], date_to):
+            for sid in targets:
+                out.setdefault((sid, str(d)), closed_reason(row))
+            d += timedelta(days=1)
+    return out
 
 
 def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class_date: date,
@@ -328,6 +349,7 @@ def perform_class_booking(conn, cursor, *, user_id: int, schedule_id: int, class
 
     validate_booking_window(cursor, schedule, class_date)
 
+    ensure_branch_open(cursor, schedule["branch_id"], class_date)
     if get_cancelled_sessions(cursor, [schedule_id], class_date, class_date):
         raise _bad_request("SESSION_CANCELLED", "Sesi kelas ini dibatalkan oleh studio")
 

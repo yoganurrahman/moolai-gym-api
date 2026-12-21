@@ -17,6 +17,7 @@ from typing import Optional
 
 from fastapi import HTTPException, status
 
+from app.services.branch_closure import ensure_branch_open
 from app.services.notify import fmt_when, notify, trainer_user_id
 
 ACTIVE_BOOKING_STATUSES = ("booked", "attended")
@@ -198,6 +199,7 @@ def create_pt_booking(cursor, *, user_id: int, branch_id: int, booking_date: dat
 
     if booking_date < date.today() or datetime.combine(booking_date, start) <= now:
         raise _bad_request("PAST_DATE", "Tidak bisa booking untuk waktu yang sudah lewat")
+    ensure_branch_open(cursor, branch_id, booking_date, "Booking PT")
 
     if enforce_advance_days:
         max_days = get_setting_int(cursor, "pt_booking_advance_days", 14)

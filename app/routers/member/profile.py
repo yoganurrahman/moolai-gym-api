@@ -2,13 +2,14 @@
 Member Profile Router - Member profile management
 """
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, Field, EmailStr
 
 from app.db import get_db_connection
+from app.services.branch_closure import closures_between, fmt_range
 from app.middleware import verify_bearer_token, assert_can_set_own_default_branch
 from app.services.profile_fields import (
     PROFILE_SELECT,
@@ -256,7 +257,24 @@ def get_branches(auth: dict = Depends(verify_bearer_token)):
         )
         branches = cursor.fetchall()
 
+        # Tanggal tutup hari ini & terdekat (30 hari ke depan)
+        today = date.today()
+        closures = closures_between(cursor, [b["id"] for b in branches], today, today + timedelta(days=30))
+
         for b in branches:
+            mine = [c for c in closures if c["branch_id"] in (None, b["id"])]
+            now_c = next((c for c in mine if c["start_date"] <= today), None)
+            next_c = next((c for c in mine if c["start_date"] > today), None)
+            b["closed_today"] = (
+                {"reason": now_c["reason"], "until": str(now_c["end_date"]),
+                 "label": fmt_range(now_c["start_date"], now_c["end_date"])}
+                if now_c else None
+            )
+            b["next_closure"] = (
+                {"reason": next_c["reason"], "start_date": str(next_c["start_date"]),
+                 "label": fmt_range(next_c["start_date"], next_c["end_date"])}
+                if next_c else None
+            )
             if b.get("opening_time"):
                 b["opening_time"] = str(b["opening_time"])
             if b.get("closing_time"):
