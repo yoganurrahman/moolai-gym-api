@@ -66,6 +66,7 @@ INSERT IGNORE INTO fin_categories (name, kind, cash_flow_group, system_key, sort
     ('Selisih / Rusak Stok', 'expense', 'operating', 'stock_loss', 23),
     ('Selisih Kas', 'expense', 'operating', 'cash_difference', 24),
     ('Gaji & Upah', 'expense', 'operating', 'expense_salary', 30),
+    ('Komisi', 'expense', 'operating', 'expense_commission', 30),
     ('Sewa Tempat', 'expense', 'operating', 'expense_rent', 31),
     ('Listrik, Air & Internet', 'expense', 'operating', 'expense_utilities', 32),
     ('Perawatan Alat & Gedung', 'expense', 'operating', 'expense_maintenance', 33),
@@ -78,6 +79,7 @@ INSERT IGNORE INTO fin_categories (name, kind, cash_flow_group, system_key, sort
     ('Setoran Modal', 'equity', 'financing', 'capital_in', 50),
     ('Tarik Modal (Prive)', 'equity', 'financing', 'capital_out', 51),
     ('Saldo Awal', 'equity', 'financing', 'opening_equity', 52),
+    ('Antar Cabang', 'equity', 'financing', 'interbranch', 53),
     ('Pajak Terutang', 'liability', 'operating', 'tax_payable', 60),
     ('Kewajiban Poin', 'liability', 'operating', 'points_liability', 61),
     ('Persediaan Barang', 'asset', 'operating', 'inventory', 70);
@@ -114,7 +116,7 @@ CREATE TABLE IF NOT EXISTS payment_option_accounts (
 
 -- Akun awal (hanya bila belum ada akun sama sekali)
 INSERT INTO fin_accounts (name, type, sort_order)
-SELECT 'Kas Kasir', 'cash', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM fin_accounts);
+SELECT 'Kas Pusat', 'cash', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM fin_accounts);
 INSERT INTO fin_accounts (name, type, sort_order)
 SELECT 'BCA', 'bank', 2 FROM DUAL WHERE (SELECT COUNT(*) FROM fin_accounts) = 1;
 -- Saldo payment gateway (QRIS / VA / kartu kredit) sebelum dicairkan ke bank
@@ -128,6 +130,20 @@ INSERT IGNORE INTO payment_options (code, name, icon, show_pos, show_member, sor
     ('cash', 'Tunai', 'cash', 1, 1, 1, (SELECT id FROM fin_accounts WHERE type = 'cash' ORDER BY id LIMIT 1)),
     ('qris', 'QRIS / VA / CC / Lainnya', 'qris', 1, 1, 2, (SELECT id FROM fin_accounts WHERE name = 'Midtrans' LIMIT 1)),
     ('transfer', 'Transfer Bank', 'bank', 1, 1, 3, (SELECT id FROM fin_accounts WHERE type = 'bank' ORDER BY id LIMIT 1));
+
+-- Akun kas per cabang ("Kas Kasir JKT", ...) + Tunai di tiap cabang masuk ke kas cabangnya
+INSERT INTO fin_accounts (name, type, branch_id, sort_order)
+SELECT CONCAT('Kas Kasir ', b.code), 'cash', b.id, 1
+FROM branches b
+WHERE b.is_active = 1
+  AND NOT EXISTS (SELECT 1 FROM fin_accounts a WHERE a.type = 'cash' AND a.branch_id = b.id);
+
+INSERT IGNORE INTO payment_option_accounts (payment_option_id, branch_id, account_id)
+SELECT po.id, a.branch_id, MIN(a.id)
+FROM payment_options po
+JOIN fin_accounts a ON a.type = 'cash' AND a.branch_id IS NOT NULL
+WHERE po.code = 'cash'
+GROUP BY po.id, a.branch_id;
 
 -- ── Jurnal ──
 CREATE TABLE IF NOT EXISTS fin_entries (
@@ -170,11 +186,41 @@ CREATE TABLE IF NOT EXISTS fin_lines (
     CONSTRAINT fin_lines_entry_fk FOREIGN KEY (entry_id) REFERENCES fin_entries (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
+-- Transfer antar cabang: 2 catatan saling terhubung (batal → keduanya)
+SET @c := (SELECT COUNT(*) FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'fin_entries' AND COLUMN_NAME = 'pair_id');
+SET @s := IF(@c = 0, 'ALTER TABLE fin_entries ADD COLUMN pair_id INT NULL', 'SELECT 1');
+PREPARE st FROM @s; EXECUTE st; DEALLOCATE PREPARE st;
+
 -- Pembelian stok dibayar dari akun (tambah stok di menu Produk)
 SET @c := (SELECT COUNT(*) FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product_stock_logs' AND COLUMN_NAME = 'fin_account_id');
 SET @s := IF(@c = 0, 'ALTER TABLE product_stock_logs ADD COLUMN fin_account_id INT NULL, ADD COLUMN fin_amount DECIMAL(14,2) NULL', 'SELECT 1');
 PREPARE st FROM @s; EXECUTE st; DEALLOCATE PREPARE st;
+
+-- Harga modal per kejadian: snapshot saat stok bergerak (HPP bulan lalu tidak
+-- berubah walau harga modal diganti). Log lama memakai harga modal saat migrasi.
+SET @c := (SELECT COUNT(*) FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product_stock_logs' AND COLUMN_NAME = 'unit_cost');
+SET @s := IF(@c = 0, 'ALTER TABLE product_stock_logs ADD COLUMN unit_cost DECIMAL(12,2) NULL', 'SELECT 1');
+PREPARE st FROM @s; EXECUTE st; DEALLOCATE PREPARE st;
+UPDATE product_stock_logs l JOIN products p ON p.id = l.product_id
+SET l.unit_cost = COALESCE(p.cost_price, 0) WHERE l.unit_cost IS NULL;
+
+-- Perubahan harga modal: sisa stok per cabang saat itu dinilai ulang
+CREATE TABLE IF NOT EXISTS product_cost_changes (
+    id INT NOT NULL AUTO_INCREMENT,
+    product_id INT NOT NULL,
+    branch_id INT NOT NULL,
+    quantity INT NOT NULL,                       -- sisa stok cabang saat harga diubah
+    old_cost DECIMAL(12,2) NOT NULL,
+    new_cost DECIMAL(12,2) NOT NULL,
+    changed_by INT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_cost_changes_product (product_id, id),
+    CONSTRAINT cost_changes_product_fk FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- ── Izin ──
 INSERT IGNORE INTO permissions (name, description, created_at) VALUES

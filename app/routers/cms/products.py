@@ -488,12 +488,18 @@ def update_product(
         params.append(datetime.now())
         params.append(product_id)
 
+        cursor.execute("SELECT cost_price, is_rental FROM products WHERE id = %s", (product_id,))
+        before = cursor.fetchone() or {}
         cursor.execute(
             f"UPDATE products SET {', '.join(update_fields)} WHERE id = %s",
             params,
         )
-        # Harga modal / jenis sewa berubah → nilai persediaan & HPP dihitung ulang
-        if request.cost_price is not None or request.is_rental is not None:
+        # Harga modal berubah → hanya sisa stok yang dinilai ulang (HPP lama tetap)
+        if request.cost_price is not None:
+            finance.safe_sync(cursor, finance.record_cost_change, product_id,
+                              before.get("cost_price") or 0, request.cost_price, auth["user_id"])
+        # Jenis sewa berubah → catatan persediaan produk disusun ulang
+        if request.is_rental is not None and bool(before.get("is_rental")) != request.is_rental:
             finance.safe_sync(cursor, finance.sync_product_inventory, product_id)
         conn.commit()
 
@@ -625,11 +631,18 @@ def adjust_stock(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail={"error_code": "PERMISSION_DENIED", "message": "Tidak boleh mencatat pembayaran stok"},
                 )
-            cursor.execute("SELECT id FROM fin_accounts WHERE id = %s AND is_active = 1", (paid_account,))
-            if not cursor.fetchone():
+            cursor.execute("SELECT branch_id FROM fin_accounts WHERE id = %s AND is_active = 1", (paid_account,))
+            acc = cursor.fetchone()
+            if not acc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={"error_code": "ACCOUNT_UNAVAILABLE", "message": "Akun kas / bank tidak ditemukan"},
+                )
+            # Akun milik cabang lain tidak boleh membayar stok cabang ini
+            if acc["branch_id"] and acc["branch_id"] != branch_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "ACCOUNT_OTHER_BRANCH", "message": "Akun itu milik cabang lain"},
                 )
 
         # Log with branch_id

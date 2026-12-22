@@ -77,6 +77,7 @@ class EntryIn(BaseModel):
     to_account_id: Optional[int] = None
     direction: Optional[str] = Field(None, pattern=r"^(in|out)$")
     branch_id: Optional[int] = None
+    general: bool = False  # Umum / Pusat (tidak masuk cabang mana pun)
     description: Optional[str] = Field(None, max_length=255)
     attachment: Optional[str] = Field(None, max_length=255)
 
@@ -493,7 +494,23 @@ def create_entry(request: EntryIn, auth: dict = Depends(verify_bearer_token)):
             if not a or a["type"] != "cash" or a["branch_id"] not in (branch, None):
                 raise HTTPException(403, {"error_code": "ACCOUNT_NOT_ALLOWED",
                                           "message": "Hanya akun kas cabangmu yang bisa dipakai"})
-        entry_id = finance.create_manual(cursor, request.model_dump(), auth["user_id"])
+        data = request.model_dump()
+        scope = get_user_branch_scope(auth["user_id"], cursor)
+        if not manager:
+            data.update(branch_id=scope["default"], general=False)  # kas kecil: cabang sendiri
+        elif data["general"] and scope["restricted"]:
+            raise HTTPException(403, {"error_code": "GENERAL_NOT_ALLOWED",
+                                      "message": "Catatan Umum/Pusat hanya untuk admin semua cabang"})
+        elif not data["general"] and not data["branch_id"]:
+            # Tanpa cabang & tanpa tanda Umum: pakai cabang akun (bila ada)
+            cursor.execute("SELECT branch_id FROM fin_accounts WHERE id = %s", (data["account_id"],))
+            a = cursor.fetchone()
+            if not (a and a["branch_id"]):
+                raise HTTPException(400, {"error_code": "BRANCH_REQUIRED",
+                                          "message": "Pilih cabang atau Umum / Pusat"})
+        if data["branch_id"] and scope["restricted"] and data["branch_id"] not in scope["allowed"]:
+            raise HTTPException(403, {"error_code": "BRANCH_NOT_ALLOWED", "message": "Cabang tidak diizinkan"})
+        entry_id = finance.create_manual(cursor, data, auth["user_id"])
         return {"success": True, "message": "Catatan disimpan", "data": {"id": entry_id}}
     return _run(run, write=True)
 
@@ -577,6 +594,12 @@ def report_profit_loss(date_from: Optional[date] = None, date_to: Optional[date]
     def run(cursor):
         data = finance.profit_loss(cursor, start, end, branch_id)
         prev = finance.profit_loss(cursor, prev_start, prev_end, branch_id)
+        if branch_id:
+            # Catatan Umum/Pusat tidak masuk laporan cabang mana pun
+            g = finance.profit_loss(cursor, start, end, "general")
+            data["general"] = {"total_income": g["total_income"],
+                               "total_expenses": round(g["total_expenses"] + g["total_cogs"], 2),
+                               "net_profit": g["net_profit"]}
         data.update(date_from=str(start), date_to=str(end), previous={
             "date_from": str(prev_start), "date_to": str(prev_end), "total_income": prev["total_income"],
             "total_expenses": prev["total_expenses"] + prev["total_cogs"], "net_profit": prev["net_profit"],
@@ -602,6 +625,8 @@ def report_cash_flow(date_from: Optional[date] = None, date_to: Optional[date] =
     def run(cursor):
         data = finance.cash_flow(cursor, start, end, branch_id, account_id)
         data.update(date_from=str(start), date_to=str(end))
+        if branch_id and not account_id:
+            data["general"] = {"net_change": finance.cash_flow(cursor, start, end, "general")["net_change"]}
         return {"success": True, "data": data}
     return _run(run)
 

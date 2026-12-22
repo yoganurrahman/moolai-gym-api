@@ -30,7 +30,7 @@ from fastapi import HTTPException, status
 
 logger = logging.getLogger(__name__)
 
-AUTO_SOURCES = ("transaction", "refund", "point", "stock_log", "stock_opening", "account_opening")
+AUTO_SOURCES = ("transaction", "refund", "point", "stock_log", "stock_opening", "cost_change", "account_opening")
 REVENUE_BY_ITEM = {
     "membership": "revenue_membership",
     "class_pass": "revenue_class_pass",
@@ -291,7 +291,7 @@ def sync_stock_log(cursor, log_id: int) -> None:
     delete_auto(cursor, "stock_log", log_id)
     cursor.execute(
         """
-        SELECT l.*, p.name AS product_name, COALESCE(p.cost_price, 0) AS cost, p.is_rental
+        SELECT l.*, p.name AS product_name, COALESCE(l.unit_cost, p.cost_price, 0) AS cost, p.is_rental
         FROM product_stock_logs l JOIN products p ON p.id = l.product_id
         WHERE l.id = %s
         """,
@@ -300,6 +300,9 @@ def sync_stock_log(cursor, log_id: int) -> None:
     l = cursor.fetchone()
     if not l or l["is_rental"]:
         return
+    if l["unit_cost"] is None:
+        # Snapshot harga modal saat kejadian (sekali; hitung ulang memakai nilai ini)
+        cursor.execute("UPDATE product_stock_logs SET unit_cost = %s WHERE id = %s", (l["cost"], log_id))
     qty = int(l["quantity"] or 0)
     value = round(qty * _num(l["cost"]), 2)
     inbound = l["type"] == "in" or (l["type"] == "adjustment" and l["stock_after"] > l["stock_before"])
@@ -344,11 +347,65 @@ def sync_stock_log(cursor, log_id: int) -> None:
 
 
 def sync_product_inventory(cursor, product_id: int) -> None:
-    """Hitung ulang semua catatan persediaan satu produk (mis. harga modal berubah)."""
+    """Hitung ulang semua catatan persediaan satu produk dari data tersimpan
+    (harga modal per kejadian, bukan harga modal terbaru)."""
     cursor.execute("SELECT id FROM product_stock_logs WHERE product_id = %s ORDER BY id", (product_id,))
     for r in cursor.fetchall():
         sync_stock_log(cursor, r["id"])
+    cursor.execute("SELECT id FROM product_cost_changes WHERE product_id = %s ORDER BY id", (product_id,))
+    for r in cursor.fetchall():
+        sync_cost_change(cursor, r["id"])
     _sync_stock_opening(cursor, product_id)
+
+
+def record_cost_change(cursor, product_id: int, old_cost, new_cost, user_id=None) -> None:
+    """Harga modal diubah: catat sisa stok tiap cabang saat ini & nilai ulang
+    selisihnya di tanggal perubahan. Riwayat (HPP bulan lalu) tidak berubah."""
+    old_cost, new_cost = _num(old_cost), _num(new_cost)
+    if round(old_cost - new_cost, 2) == 0:
+        return
+    cursor.execute("SELECT is_rental FROM products WHERE id = %s", (product_id,))
+    p = cursor.fetchone()
+    if not p or p["is_rental"]:
+        return
+    cursor.execute(
+        "SELECT branch_id, stock FROM branch_product_stock WHERE product_id = %s AND stock > 0", (product_id,)
+    )
+    for s in cursor.fetchall():
+        cursor.execute(
+            """
+            INSERT INTO product_cost_changes (product_id, branch_id, quantity, old_cost, new_cost, changed_by, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (product_id, s["branch_id"], s["stock"], old_cost, new_cost, user_id, datetime.now()),
+        )
+        sync_cost_change(cursor, cursor.lastrowid)
+
+
+def sync_cost_change(cursor, change_id: int) -> None:
+    delete_auto(cursor, "cost_change", change_id)
+    cursor.execute(
+        """
+        SELECT c.*, p.name AS product_name FROM product_cost_changes c
+        JOIN products p ON p.id = c.product_id WHERE c.id = %s
+        """,
+        (change_id,),
+    )
+    c = cursor.fetchone()
+    if not c:
+        return
+    old, new = _num(c["old_cost"]), _num(c["new_cost"])
+    value = round(abs(new - old) * int(c["quantity"]), 2)
+    if not value:
+        return
+    inventory = category_id(cursor, "inventory")
+    # Mulai / berhenti memakai harga modal = penilaian awal (modal), bukan untung/rugi
+    other = category_id(cursor, "opening_equity" if not old or not new else "stock_loss")
+    lines = [(None, inventory, value, 0), (None, other, 0, value)] if new > old else \
+        [(None, other, value, 0), (None, inventory, 0, value)]
+    post_entry(cursor, entry_date=c["created_at"], kind="stock", lines=lines, source_type="cost_change",
+               source_id=change_id, branch_id=c["branch_id"], amount=value,
+               description=f"Penyesuaian harga modal {c['product_name']} ({int(old):,} → {int(new):,})".replace(",", "."))
 
 
 def _sync_stock_opening(cursor, product_id: int) -> None:
@@ -357,8 +414,15 @@ def _sync_stock_opening(cursor, product_id: int) -> None:
         "DELETE FROM fin_entries WHERE source_type = 'stock_opening' AND source_id DIV %s = %s",
         (STOCK_OPENING_ID, product_id),
     )
+    # Harga modal awal = sebelum perubahan pertama (perubahan dinilai terpisah)
     cursor.execute(
-        "SELECT name, COALESCE(cost_price, 0) AS cost, is_rental FROM products WHERE id = %s", (product_id,)
+        """
+        SELECT p.name, p.is_rental,
+               COALESCE((SELECT c.old_cost FROM product_cost_changes c WHERE c.product_id = p.id
+                         ORDER BY c.id LIMIT 1), p.cost_price, 0) AS cost
+        FROM products p WHERE p.id = %s
+        """,
+        (product_id,),
     )
     p = cursor.fetchone()
     if not p or p["is_rental"] or _num(p["cost"]) <= 0:
@@ -469,7 +533,10 @@ def create_manual(cursor, data: dict, user_id: int) -> int:
         raise _err(400, "INVALID_AMOUNT", "Nominal harus lebih dari 0")
 
     account = _active_account(cursor, data.get("account_id"))
-    branch_id = data.get("branch_id") or account["branch_id"]
+    # Cabang catatan: dipilih di form, atau Umum/Pusat (general=True → NULL).
+    # Akun milik cabang hanya boleh dipakai untuk cabang itu.
+    branch_id = None if data.get("general") else (data.get("branch_id") or account["branch_id"])
+    _check_account_branch(cursor, account, branch_id)
     # Akun utang hanya untuk Uang Keluar (beli secara utang) & Transfer (bayar utang)
     if account["type"] == "payable" and kind not in ("expense", "transfer"):
         raise _err(400, "PAYABLE_NOT_ALLOWED", "Akun utang hanya untuk uang keluar atau transfer")
@@ -493,16 +560,27 @@ def create_manual(cursor, data: dict, user_id: int) -> int:
             raise _err(400, "SAME_ACCOUNT", "Akun asal dan tujuan tidak boleh sama")
         # Ke akun utang = bayar utang; dari akun utang = terima pinjaman
         debt = "payable" in (account["type"], to["type"])
-        return post_entry(
-            cursor, entry_date=data["entry_date"], kind="debt" if debt else "transfer",
-            lines=[(to["id"], None, amount, 0), (account["id"], None, 0, amount)],
-            branch_id=branch_id, account_id=account["id"], amount=amount, direction="none",
-            description=data.get("description") or (
-                f"Bayar {to['name']}" if to["type"] == "payable" else
-                f"Pinjaman {account['name']}" if debt else f"Transfer {account['name']} → {to['name']}"
-            ),
-            attachment=data.get("attachment"), created_by=user_id,
+        kind_ = "debt" if debt else "transfer"
+        desc = data.get("description") or (
+            f"Bayar {to['name']}" if to["type"] == "payable" else
+            f"Pinjaman {account['name']}" if debt else f"Transfer {account['name']} → {to['name']}"
         )
+        to_branch = to["branch_id"] or branch_id
+        common = dict(entry_date=data["entry_date"], amount=amount, direction="none", description=desc,
+                      attachment=data.get("attachment"), created_by=user_id)
+        if to_branch == branch_id:
+            return post_entry(cursor, kind=kind_, lines=[(to["id"], None, amount, 0), (account["id"], None, 0, amount)],
+                              branch_id=branch_id, account_id=account["id"], **common)
+        # Antar cabang: dipecah 2 catatan (keluar di cabang asal, masuk di cabang
+        # tujuan) lewat pos "Antar Cabang" → tiap cabang tetap seimbang
+        inter = category_id(cursor, "interbranch")
+        out_id = post_entry(cursor, kind=kind_, lines=[(None, inter, amount, 0), (account["id"], None, 0, amount)],
+                            branch_id=branch_id, account_id=account["id"], category_id_=inter, **common)
+        in_id = post_entry(cursor, kind=kind_, lines=[(to["id"], None, amount, 0), (None, inter, 0, amount)],
+                           branch_id=to_branch, account_id=to["id"], category_id_=inter, **common)
+        cursor.execute("UPDATE fin_entries SET pair_id = %s WHERE id = %s", (in_id, out_id))
+        cursor.execute("UPDATE fin_entries SET pair_id = %s WHERE id = %s", (out_id, in_id))
+        return out_id
 
     lines = [(account["id"], None, amount, 0), (None, cat["id"], 0, amount)] if direction == "in" else \
         [(None, cat["id"], amount, 0), (account["id"], None, 0, amount)]
@@ -522,10 +600,21 @@ def void_entry(cursor, entry_id: int, reason: str, user_id: int) -> None:
         raise _err(400, "AUTO_ENTRY", "Catatan otomatis tidak bisa dibatalkan (ubah dari sumbernya)")
     if e["voided_at"]:
         raise _err(409, "ALREADY_VOIDED", "Catatan sudah dibatalkan")
+    # Transfer antar cabang: kedua catatannya ikut dibatalkan
     cursor.execute(
-        "UPDATE fin_entries SET voided_at = %s, voided_by = %s, void_reason = %s WHERE id = %s",
-        (datetime.now(), user_id, reason[:255], entry_id),
+        "UPDATE fin_entries SET voided_at = %s, voided_by = %s, void_reason = %s "
+        "WHERE (id = %s OR id = %s) AND voided_at IS NULL",
+        (datetime.now(), user_id, reason[:255], entry_id, e.get("pair_id") or entry_id),
     )
+
+
+def _check_account_branch(cursor, account: dict, branch_id) -> None:
+    """Akun milik cabang tertentu hanya untuk catatan cabang itu."""
+    if account["branch_id"] and account["branch_id"] != branch_id:
+        cursor.execute("SELECT name FROM branches WHERE id = %s", (account["branch_id"],))
+        b = cursor.fetchone()
+        raise _err(400, "ACCOUNT_OTHER_BRANCH",
+                   f"Akun {account['name']} milik cabang {b['name'] if b else '-'}; pilih cabang itu")
 
 
 def _active_account(cursor, account_id) -> dict:
@@ -559,7 +648,9 @@ def _category(cursor, cat_id, kind) -> dict:
 
 def _where(alias="e", branch_id=None, start=None, end=None, before=None):
     sql, params = [f"{alias}.voided_at IS NULL"], []
-    if branch_id:
+    if branch_id == "general":
+        sql.append(f"{alias}.branch_id IS NULL")  # Umum / Pusat
+    elif branch_id:
         sql.append(f"{alias}.branch_id = %s")
         params.append(branch_id)
     if start:
@@ -637,16 +728,24 @@ def profit_loss(cursor, start, end, branch_id=None) -> dict:
 
 
 def balance_sheet(cursor, as_of, branch_id=None) -> dict:
-    accounts = [a for a in account_balances(cursor, as_of=as_of, branch_id=branch_id) if a["balance"] or a["is_active"]]
+    accounts = [a for a in account_balances(cursor, as_of=as_of, branch_id=branch_id)
+                if a["balance"] or (a["is_active"] and (not branch_id or a["branch_id"] in (None, branch_id)))]
     cats = _category_totals(cursor, ("asset", "liability", "equity"), branch_id=branch_id, end=as_of)
-    pl = _category_totals(cursor, ("income", "expense"), branch_id=branch_id, end=as_of)
-    retained = round(sum(r["amount"] if r["kind"] == "income" else -r["amount"] for r in pl), 2)
+    # Laba ditahan = laba s/d akhir tahun lalu; laba tahun berjalan = 1 Jan s/d as_of
+    def _profit(**kw):
+        rows = _category_totals(cursor, ("income", "expense"), branch_id=branch_id, **kw)
+        return round(sum(r["amount"] if r["kind"] == "income" else -r["amount"] for r in rows), 2)
+
+    year_start = date(_day(as_of).year, 1, 1)
+    retained = _profit(before=year_start)
+    current = _profit(start=year_start, end=as_of)
     assets = [{"name": a["name"], "amount": a["balance"], "group": "cash"} for a in accounts if not a["is_payable"]] + \
         [{"name": c["name"], "amount": c["amount"], "group": "other"} for c in cats if c["kind"] == "asset"]
     liabilities = [{"name": a["name"], "amount": a["balance"]} for a in accounts if a["is_payable"]] + \
         [{"name": c["name"], "amount": c["amount"]} for c in cats if c["kind"] == "liability"]
     equity = [{"name": c["name"], "amount": c["amount"]} for c in cats if c["kind"] == "equity"]
     equity.append({"name": "Laba Ditahan", "amount": retained})
+    equity.append({"name": f"Laba Tahun Berjalan ({year_start.year})", "amount": current})
     t_assets = round(sum(a["amount"] for a in assets), 2)
     t_liab = round(sum(l["amount"] for l in liabilities), 2)
     t_equity = round(sum(e["amount"] for e in equity), 2)
@@ -680,7 +779,7 @@ def cash_flow(cursor, start, end, branch_id=None, account_id=None) -> dict:
     where, params = _where(branch_id=branch_id, start=start, end=end)
     cursor.execute(
         f"""
-        SELECT e.kind, c.name AS category_name, c.cash_flow_group,
+        SELECT e.kind, c.name AS category_name, c.cash_flow_group, c.system_key,
                SUM(l.debit - l.credit) AS net
         FROM fin_lines l
         JOIN fin_entries e ON e.id = l.entry_id
@@ -695,7 +794,9 @@ def cash_flow(cursor, start, end, branch_id=None, account_id=None) -> dict:
         net = round(_num(r["net"]), 2)
         if not net:
             continue
-        if r["kind"] == "transfer":
+        if r["system_key"] == "interbranch":
+            label, group = ("Masuk dari cabang lain" if net > 0 else "Kirim ke cabang lain"), "financing"
+        elif r["kind"] == "transfer":
             label, group = ("Transfer masuk" if net > 0 else "Transfer keluar"), "financing"
         elif r["kind"] == "debt":
             label, group = ("Terima pinjaman", "financing") if net > 0 else ("Bayar utang", "operating")
