@@ -282,6 +282,9 @@ def job_expire_pending_transactions() -> dict:
                 )
             changed = cursor.rowcount
             if changed:
+                # Sesi bayar online yang tersisa ditutup (Midtrans juga kedaluwarsa sendiri)
+                from app.services import transaction_gateway as tg
+                tg.void_pending(cursor, tid, new_status="expired")
                 row = rows[tid]
                 notify(
                     cursor, row["user_id"], ntype="warning", branch_id=row["branch_id"],

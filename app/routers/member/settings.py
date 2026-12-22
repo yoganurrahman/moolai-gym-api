@@ -105,8 +105,11 @@ def get_payment_options(all: bool = False, auth: dict = Depends(verify_bearer_to
     cursor = conn.cursor(dictionary=True)
     try:
         rows = payment_options_rows(cursor, None if all else "member")
+        from app.services import midtrans as mt
         return {
             "success": True,
+            # Bayar online (Midtrans) aktif → metode "qris" dibayar lewat halaman Midtrans
+            "online_payment": {"available": mt.is_ready(mt.read_settings(cursor)), "code": mt.PAYMENT_OPTION_CODE},
             "data": [
                 {k: r[k] for k in ("code", "name", "icon", "instructions", "is_active", "show_member")}
                 for r in rows

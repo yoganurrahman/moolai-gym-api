@@ -127,9 +127,9 @@ INSERT INTO fin_accounts (name, type, sort_order)
 SELECT 'Utang Usaha', 'payable', 9 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM fin_accounts WHERE type = 'payable');
 
 INSERT IGNORE INTO payment_options (code, name, icon, show_pos, show_member, sort_order, default_account_id) VALUES
-    ('cash', 'Tunai', 'cash', 1, 1, 1, (SELECT id FROM fin_accounts WHERE type = 'cash' ORDER BY id LIMIT 1)),
-    ('qris', 'QRIS / VA / CC / Lainnya', 'qris', 1, 1, 2, (SELECT id FROM fin_accounts WHERE name = 'Midtrans' LIMIT 1)),
-    ('transfer', 'Transfer Bank', 'bank', 1, 1, 3, (SELECT id FROM fin_accounts WHERE type = 'bank' ORDER BY id LIMIT 1));
+    ('cash', 'Tunai', 'cash', 1, 1, 3, (SELECT id FROM fin_accounts WHERE type = 'cash' ORDER BY id LIMIT 1)),
+    ('qris', 'QRIS / VA / CC / Lainnya', 'qris', 1, 1, 1, (SELECT id FROM fin_accounts WHERE name = 'Midtrans' LIMIT 1)),
+    ('transfer', 'Transfer Bank', 'bank', 1, 1, 2, (SELECT id FROM fin_accounts WHERE type = 'bank' ORDER BY id LIMIT 1));
 
 -- Akun kas per cabang ("Kas Kasir JKT", ...) + Tunai di tiap cabang masuk ke kas cabangnya
 INSERT INTO fin_accounts (name, type, branch_id, sort_order)

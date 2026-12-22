@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query, File, Form
 from pydantic import BaseModel, Field
 
 from app.db import get_db_connection
+from app.services import transaction_gateway as tg
 from app.services.finance import ensure_payment_option
 from app.services.notify import fmt_rp, fmt_when, notify, notify_staff
 from app.services.invoice_pdf import invoice_filename, load_invoice_data, render_invoice_pdf
@@ -254,7 +255,10 @@ def cancel_my_transaction(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses dan tidak bisa dibatalkan"},
             )
+        # Sesi bayar online yang masih terbuka ikut dihentikan
+        stale = tg.void_pending(cursor, transaction_id)
         conn.commit()
+        tg.expire_after_commit(stale)
         return {"success": True, "message": "Transaksi berhasil dibatalkan"}
     except HTTPException:
         conn.rollback()
@@ -275,6 +279,7 @@ def cancel_my_transaction(
 def submit_payment(
     transaction_id: int = Form(...),
     file: Optional[UploadFile] = File(None),
+    payment_method: Optional[str] = Form(None),
     auth: dict = Depends(verify_bearer_token),
 ):
     """
@@ -301,12 +306,36 @@ def submit_payment(
                 detail={"error_code": "TRANSACTION_NOT_FOUND", "message": "Transaksi tidak ditemukan atau sudah diproses"},
             )
 
-        # Cash payment requires proof
-        if transaction["payment_method"] == "cash" and file is None and not transaction.get("payment_proof"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error_code": "PROOF_REQUIRED", "message": "Pembayaran tunai memerlukan bukti pembayaran"},
+        # Member boleh ganti cara bayar manual di langkah ini (mis. Transfer → Tunai).
+        # Metode online (Midtrans) dibayar lewat halaman Midtrans, bukan di sini.
+        if payment_method and payment_method != transaction["payment_method"]:
+            from app.services import midtrans as mt
+            if payment_method == mt.PAYMENT_OPTION_CODE and mt.is_ready(mt.read_settings(cursor)):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"error_code": "USE_ONLINE_PAYMENT", "message": "Metode ini dibayar lewat halaman Midtrans"},
+                )
+            ensure_payment_option(cursor, payment_method, "member")
+            cursor.execute(
+                "UPDATE transactions SET payment_method = %s WHERE id = %s", (payment_method, transaction_id)
             )
+            transaction["payment_method"] = payment_method
+
+        # Beralih ke bayar manual: sesi Midtrans yang masih terbuka dihentikan
+        # (QR / VA lama tidak bisa dibayar lagi → tidak ada pembayaran ganda)
+        stale_sessions = tg.void_pending(cursor, transaction_id)
+
+        # Tunai: bayar langsung di kasir cabang (kasir yang mengonfirmasi), tanpa
+        # bukti. Tidak ditandai "sudah bayar" → tetap kedaluwarsa 24 jam bila
+        # member tidak datang.
+        if transaction["payment_method"] == "cash" and file is None:
+            conn.commit()
+            tg.expire_after_commit(stale_sessions)
+            return {
+                "success": True,
+                "message": f"Bayar tunai di kasir cabang dengan menunjukkan kode {transaction['transaction_code']}",
+                "data": {"transaction_id": transaction_id, "payment_method": "cash"},
+            }
 
         payment_proof_path = None
 
@@ -375,6 +404,7 @@ def submit_payment(
         )
 
         conn.commit()
+        tg.expire_after_commit(stale_sessions)
 
         return {
             "success": True,
@@ -775,3 +805,48 @@ def get_transaction_detail(transaction_id: int, auth: dict = Depends(verify_bear
     finally:
         cursor.close()
         conn.close()
+
+
+# ============== Bayar online (Midtrans) ==============
+
+def _gateway_run(fn):
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    stale = []
+    try:
+        data, stale = fn(cursor)
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Midtrans error: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error_code": "ONLINE_PAYMENT_FAILED", "message": str(e)},
+        )
+    finally:
+        cursor.close()
+        conn.close()
+    tg.expire_after_commit(stale)
+    return {"success": True, "data": data}
+
+
+@router.post("/{transaction_id}/midtrans")
+def start_online_payment(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Buka halaman bayar Midtrans (QRIS / VA / e-wallet / kartu) untuk transaksi pending."""
+    return _gateway_run(lambda c: tg.start(c, transaction_id, auth["user_id"]))
+
+
+@router.post("/{transaction_id}/midtrans/check")
+def check_online_payment(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Cek status pembayaran online terbaru (dipanggil aplikasi setelah halaman Midtrans)."""
+    def run(cursor):
+        cursor.execute("SELECT user_id FROM transactions WHERE id = %s", (transaction_id,))
+        t = cursor.fetchone()
+        if not t or t["user_id"] != auth["user_id"]:
+            raise HTTPException(status_code=404, detail={"error_code": "TRANSACTION_NOT_FOUND",
+                                                          "message": "Transaksi tidak ditemukan"})
+        return tg.check(cursor, transaction_id)
+    return _gateway_run(run)

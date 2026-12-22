@@ -17,7 +17,7 @@ from app.services import finance
 from app.services.points import quote_points, on_payment_completed as points_on_payment_completed, on_refund as points_on_refund
 from app.db import get_db_connection
 from app.services.notify import fmt_rp, notify
-from app.middleware import verify_bearer_token, verify_pin_token, check_permission, get_branch_id, require_branch_id, get_user_branch_scope
+from app.middleware import verify_bearer_token, verify_pin_token, check_permission, has_permission, get_branch_id, require_branch_id, get_user_branch_scope
 from app.utils.helpers import verify_password
 from app.services.pt_service import cancel_pt_booking
 from app.services.invoice_pdf import invoice_filename, load_invoice_data, render_invoice_pdf
@@ -1240,9 +1240,15 @@ def checkout(
         # saat approve-payment. Checkout hanya membuat transaksi pending + item.
         conn.commit()
 
+        # QRIS / VA / CC / Lainnya + Midtrans aktif → kasir membuka halaman bayar
+        # Midtrans; lunas otomatis saat dikonfirmasi (tanpa approve)
+        from app.services import midtrans as mt, transaction_gateway as tg
+        online = request.payment_method == mt.PAYMENT_OPTION_CODE and tg.available(cursor)
+        data["online_payment"] = online
         return {
             "success": True,
-            "message": "Transaksi berhasil dibuat, menunggu persetujuan",
+            "message": ("Transaksi dibuat, lanjutkan pembayaran online" if online
+                        else "Transaksi berhasil dibuat, menunggu persetujuan"),
             "data": data,
         }
 
@@ -1425,6 +1431,11 @@ def get_transaction(transaction_id: int, auth: dict = Depends(verify_bearer_toke
                 transaction[key] = float(transaction[key])
         transaction["discount_breakdown"] = _parse_json(transaction.get("discount_breakdown"))
         transaction["payment_submitted"] = bool(transaction.get("payment_submitted_at") or transaction.get("payment_proof"))
+        from app.services import transaction_gateway as tg
+        session = tg.latest_session(cursor, transaction_id)
+        if session:
+            session["amount"] = float(session["amount"])
+        transaction["online_payment"] = session
 
         for item in transaction["items"]:
             for key in ITEM_MONEY_KEYS:
@@ -2580,6 +2591,9 @@ def reject_payment(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error_code": "TRANSACTION_NOT_PENDING", "message": "Transaksi sudah diproses sebelumnya (status bukan pending)"},
             )
+        # Sesi bayar online yang masih terbuka ikut dihentikan (DB; Midtrans setelah commit)
+        from app.services import transaction_gateway as tg
+        stale_sessions = tg.void_pending(cursor, transaction_id)
         notify(
             cursor, locked.get("user_id"), ntype="error", branch_id=locked["branch_id"],
             title="Pembayaran ditolak",
@@ -2588,6 +2602,7 @@ def reject_payment(
         )
 
         conn.commit()
+        tg.expire_after_commit(stale_sessions)
 
         return {
             "success": True,
@@ -2607,3 +2622,51 @@ def reject_payment(
     finally:
         cursor.close()
         conn.close()
+
+
+# ============== Bayar online di kasir (Midtrans) ==============
+
+def _cms_gateway(transaction_id: int, auth: dict, fn):
+    from app.services import transaction_gateway as tg
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    stale = []
+    try:
+        cursor.execute("SELECT branch_id FROM transactions WHERE id = %s", (transaction_id,))
+        t = cursor.fetchone()
+        if not t:
+            raise HTTPException(status_code=404, detail={"error_code": "TRANSACTION_NOT_FOUND",
+                                                          "message": "Transaksi tidak ditemukan"})
+        _ensure_branch_access(cursor, auth, t["branch_id"])
+        data, stale = fn(cursor)
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Midtrans kasir error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail={"error_code": "ONLINE_PAYMENT_FAILED", "message": str(e)})
+    finally:
+        cursor.close()
+        conn.close()
+    tg.expire_after_commit(stale)
+    return {"success": True, "data": data}
+
+
+@router.post("/{transaction_id}/midtrans")
+def cms_start_online_payment(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Kasir: buka halaman bayar Midtrans (QRIS / VA / e-wallet / kartu) untuk transaksi pending."""
+    check_permission(auth, "transaction.create")
+    from app.services import transaction_gateway as tg
+    return _cms_gateway(transaction_id, auth, lambda c: tg.start(c, transaction_id, auth["user_id"], staff=True))
+
+
+@router.post("/{transaction_id}/midtrans/check")
+def cms_check_online_payment(transaction_id: int, auth: dict = Depends(verify_bearer_token)):
+    """Kasir: cek status pembayaran online terbaru (lunas otomatis bila sudah dibayar)."""
+    if not has_permission(auth, "transaction.create"):
+        check_permission(auth, "transaction.view")
+    from app.services import transaction_gateway as tg
+    return _cms_gateway(transaction_id, auth, lambda c: tg.check(c, transaction_id))
